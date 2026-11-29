@@ -3,7 +3,8 @@ import { useRouter } from 'vue-router'
 
 defineProps({
   to: { type: [String, Object], default: null },
-  fallback: { type: String, default: 'dashboard' }
+  fallback: { type: String, default: 'dashboard' },
+  label: { type: String, default: '' }
 })
 
 const router = useRouter()
@@ -21,7 +22,9 @@ function goBack(to, fallback) {
     flat
     color="primary"
     icon="arrow_back"
-    aria-label="Volver"
+    :aria-label="label || 'Volver'"
+    :label="label || undefined"
+    :class="{ 'back-link-pill': label }"
     class="back-link"
     @click="goBack(to, fallback)"
   />

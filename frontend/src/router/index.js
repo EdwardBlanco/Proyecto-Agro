@@ -12,6 +12,8 @@ import LoginPage from '@/features/auth/pages/LoginPage.vue'
 import DashboardPage from '@/features/dashboard/pages/DashboardPage.vue'
 import RecordsPage from '@/features/records/pages/RecordsPage.vue'
 import CycleDetailPage from '@/features/records/pages/CycleDetailPage.vue'
+import AgriculturalCalendarPage from '@/features/calendar/pages/AgriculturalCalendarPage.vue'
+import IcaBookPage from '@/features/ica-book/pages/IcaBookPage.vue'
 
 // Definición de rutas públicas (login) y rutas protegidas bajo AppLayout
 const routes = [
@@ -26,12 +28,14 @@ const routes = [
       { path: 'farms/:farmId/lots', name: 'lots', component: RecordsPage, meta: { module: 'lots', title: 'Lotes' } },
       { path: 'crops', name: 'crops', component: RecordsPage, meta: { module: 'crops', title: 'Cultivos' } },
       { path: 'inputs', name: 'inputs', component: RecordsPage, meta: { module: 'inputs', title: 'Insumos' } },
+      { path: 'calendar', name: 'calendar', component: AgriculturalCalendarPage, meta: { module: 'calendar', title: 'Calendario agrícola' } },
       { path: 'cycles', name: 'cycles', component: RecordsPage, meta: { module: 'cycles', title: 'Ciclos productivos' } },
       { path: 'cycles/:id', name: 'cycle-detail', component: CycleDetailPage, meta: { module: 'cycles', title: 'Detalle del ciclo' } },
       { path: 'activities', name: 'activities', component: RecordsPage, meta: { module: 'activities', title: 'Labores e incidencias' } },
       { path: 'nurseries', name: 'nurseries', component: RecordsPage, meta: { module: 'nurseries', title: 'Semilleros' } },
       { path: 'harvests', name: 'harvests', component: RecordsPage, meta: { module: 'harvests', title: 'Cosechas' } },
       { path: 'telemetry', name: 'telemetry', component: RecordsPage, meta: { module: 'telemetry', title: 'Telemetría simulada' } },
+      { path: 'ica-book', name: 'ica-book', component: IcaBookPage, meta: { module: 'ica-book', title: 'Libro Oficial ICA' } },
       { path: 'notifications', name: 'notifications', component: RecordsPage, meta: { module: 'notifications', title: 'Notificaciones' } },
       { path: 'users', name: 'users', component: RecordsPage, meta: { module: 'users', title: 'Usuarios y permisos' } }
     ]
@@ -51,7 +55,7 @@ router.beforeEach((to) => {
   if (to.name === 'lots') {
     const farmId = typeof to.params.farmId === 'string' ? to.params.farmId : ''
     const farm = farmId ? getRecord('farms', farmId) : null
-    const isAssigned = auth.currentUser?.role === 'SuperAdmin' || auth.currentUser?.farms?.includes(farmId)
+    const isAssigned = ['SuperAdmin', 'ADMIN_PRODUCTOR'].includes(auth.currentUser?.role) || auth.currentUser?.farms?.includes(farmId)
     if (!farm || !isAssigned) return { name: 'farms' }
   }
   return true

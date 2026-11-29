@@ -20,10 +20,16 @@ const busy = ref(false)
  * Valida las credenciales locales o demo y redirige al panel principal.
  */
 async function submit() {
-  if (!email.value.trim() || !password.value) {
+  const cleanEmail = email.value.trim()
+  if (!cleanEmail || !password.value) {
     $q.notify({ type: 'negative', message: 'Ingresa tu usuario y contraseña.' })
     return
   }
+  if (/[ \t]{2,}/.test(cleanEmail)) {
+    $q.notify({ type: 'warning', message: 'El usuario o correo no debe contener dobles espacios.' })
+    return
+  }
+  email.value = cleanEmail
   busy.value = true
   try {
     await auth.login(email.value, password.value, remember.value)
@@ -49,11 +55,11 @@ async function submit() {
 
           <q-form class="login-form" novalidate @submit.prevent="submit">
             <label for="email">Correo electrónico o usuario</label>
-            <q-input id="email" v-model="email" outlined dense maxlength="254" placeholder="Ingresa tu correo o usuario" autocomplete="username" :rules="[value => Boolean(value?.trim()) || 'Este campo es obligatorio']">
+            <q-input id="email" v-model="email" outlined dense lazy-rules="ondemand" maxlength="254" placeholder="Ingresa tu correo o usuario" autocomplete="username" :rules="[value => Boolean(value?.trim()) || 'Este campo es obligatorio']">
               <template #prepend><q-icon name="person_outline" /></template>
             </q-input>
             <label for="password">Contraseña</label>
-            <q-input id="password" v-model="password" outlined dense maxlength="60" placeholder="Ingresa tu contraseña" :type="showPassword ? 'text' : 'password'" autocomplete="current-password" :rules="[value => Boolean(value) || 'Este campo es obligatorio']">
+            <q-input id="password" v-model="password" outlined dense lazy-rules="ondemand" maxlength="60" placeholder="Ingresa tu contraseña" :type="showPassword ? 'text' : 'password'" autocomplete="current-password" :rules="[value => Boolean(value) || 'Este campo es obligatorio']">
               <template #prepend><q-icon name="lock_outline" /></template>
               <template #append><q-btn flat round dense no-ripple type="button" class="password-toggle" :icon="showPassword ? 'visibility_off' : 'visibility'" :aria-label="showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'" @click="showPassword = !showPassword" /></template>
             </q-input>
@@ -71,3 +77,36 @@ async function submit() {
     </section>
   </main>
 </template>
+
+<style scoped>
+.login-form label { color: #2D6A4F; }
+.login-form :deep(.q-field__native),
+.login-form :deep(.q-field__input) { color: #212529; }
+.login-form :deep(.q-field--outlined.q-field--focused:not(.q-field--error) .q-field__control::before) {
+  border-color: #2D6A4F;
+}
+.login-form :deep(.q-field--outlined.q-field--focused:not(.q-field--error) .q-field__control) {
+  box-shadow: 0 0 0 2px rgb(45 106 79 / 18%);
+}
+.login-panel { padding: 20px 24px; }
+.login-card-brand { margin-bottom: 12px; }
+.login-card-brand .login-logo { width: min(138px, 100%); }
+.login-institutional-heading { margin-bottom: 8px; font-size: 13px; }
+.login-form-wrap h2 { margin: 6px 0; font-size: 22px; }
+.login-form { gap: 4px; }
+.login-form label { margin-top: 0; }
+.login-form :deep(.q-field) { margin-bottom: 6px; }
+.login-form :deep(.q-field:first-of-type) { margin-bottom: 6px; }
+.login-options { margin: 2px 0 4px; }
+.login-submit { min-height: 40px; }
+.private-note { margin-top: 10px; padding: 9px; }
+.login-form :deep(.q-field--with-bottom) { padding-bottom: 0; }
+.login-form :deep(.q-field__bottom) { min-height: 0; padding-top: 0; }
+.login-form :deep(.q-field__control),
+.login-form :deep(.q-field__prepend),
+.login-form :deep(.q-field__append),
+.login-form :deep(.q-field__marginal) { align-items: center; }
+.login-form :deep(.q-field__prepend),
+.login-form :deep(.q-field__append),
+.login-form :deep(.q-field__marginal) { display: inline-flex; justify-content: center; }
+</style>

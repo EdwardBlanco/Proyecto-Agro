@@ -26,10 +26,10 @@ defineEmits(['create'])
   display: flex;
   align-items: center;
   flex-direction: column;
-  gap: 10px;
-  padding: 20px;
+  gap: 8px;
+  padding: 18px 16px;
   border-color: var(--line);
-  border-radius: 14px;
+  border-radius: 12px;
   background: var(--surface);
   box-shadow: var(--shadow);
   text-align: center;

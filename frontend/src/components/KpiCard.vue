@@ -39,8 +39,8 @@ defineProps({
 
 .kpi-card .q-card__section {
   display: grid;
-  gap: 10px;
-  padding: 18px;
+  gap: 8px;
+  padding: 14px 16px;
 }
 
 .kpi-card-heading {

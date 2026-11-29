@@ -1,4 +1,4 @@
-function isValidDate(value) {
+export function isValidDate(value) {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value ?? ''))
   if (!match) return false
   const [, rawYear, rawMonth, rawDay] = match
@@ -7,6 +7,14 @@ function isValidDate(value) {
   const day = Number(rawDay)
   const date = new Date(Date.UTC(year, month - 1, day))
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+}
+
+export function hasConsecutiveSpaces(value) {
+  return /[ \t]{2,}/.test(String(value ?? ''))
+}
+
+export function normalizeSingleLineText(value) {
+  return String(value ?? '').replace(/[ \t]{2,}/g, ' ').trim()
 }
 
 function isValidUrl(value) {
@@ -26,11 +34,46 @@ export function isFieldVisible(field, values) {
 
 export function validateConfiguredFields(fields, values) {
   for (const field of fields) {
+    if (!isFieldVisible(field, values)) continue
     const value = values[field.key]
-    if (value === '' || value === null || value === undefined) continue
+    const isEmpty = value === '' || value === null || value === undefined || (Array.isArray(value) && value.length === 0)
+
+    if (field.required && isEmpty) {
+      throw new Error(`${field.label} es obligatorio.`)
+    }
+    if (isEmpty) continue
+
+    if (typeof value === 'string' && field.type !== 'password') {
+      if (hasConsecutiveSpaces(value)) {
+        throw new Error(`${field.label} no puede contener dobles espacios consecutivos.`)
+      }
+      if (field.required && !value.trim()) {
+        throw new Error(`${field.label} es obligatorio.`)
+      }
+    }
+
+    if (field.type === 'number') {
+      const numeric = Number(String(value).replace(',', '.'))
+      if (!Number.isFinite(numeric)) {
+        throw new Error(`${field.label} debe ser un número válido.`)
+      }
+      if (field.integer && !Number.isInteger(numeric)) {
+        throw new Error(`${field.label} debe ser un número entero.`)
+      }
+      if (field.min !== undefined && numeric < field.min) {
+        throw new Error(`${field.label} no puede ser menor que ${field.min}.`)
+      }
+      if (field.max !== undefined && numeric > field.max) {
+        throw new Error(`${field.label} no puede ser mayor que ${field.max}.`)
+      }
+    }
 
     if (field.type === 'date' && !isValidDate(value)) {
       throw new Error(`${field.label} debe ser una fecha válida.`)
+    }
+    if (field.type === 'datetime-local' &&
+        (!isValidDate(String(value).slice(0, 10)) || !Number.isFinite(Date.parse(value)))) {
+      throw new Error(`${field.label} debe ser una fecha y hora válidas.`)
     }
     if (field.type === 'time' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(value))) {
       throw new Error(`${field.label} debe tener un formato de hora válido.`)

@@ -7,7 +7,7 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { apiGet, apiPost, clearAuthToken, getAuthToken, setAuthToken, TOKEN_KEY } from '@/services/api'
 import { mapBackendUserToFrontend, normalizeLoginEmail } from '@/services/mappers'
-import { getRecords } from '@/services/storage'
+import { getDemoAccounts, getRecords } from '@/services/storage'
 
 export const SESSION_KEY = 'agrogestion.session.v1'
 
@@ -108,11 +108,13 @@ export const useAuthStore = defineStore('auth', () => {
     const localUser = getRecords('users').find(
       (user) => String(user.email ?? '').trim().toLowerCase() === email
     )
+    const demoAccount = getDemoAccounts().find((account) => account.email === email)
     if (localUser?.active === false) {
       throw new Error('La cuenta está inactiva. Contacta al administrador.')
     }
-    if (localUser && Object.prototype.hasOwnProperty.call(localUser, 'password')) {
-      if (localUser.password !== String(password)) {
+    const localPassword = localUser?.password ?? demoAccount?.password
+    if (localUser && localPassword !== undefined) {
+      if (localPassword !== String(password)) {
         throw new Error('Correo o contraseña incorrectos.')
       }
       const user = { ...localUser }

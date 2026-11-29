@@ -222,8 +222,8 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.operator-dashboard-page { max-width: 1500px; margin: 0 auto; padding: 28px 32px 48px; }
-.operator-welcome { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 22px; }
+.operator-dashboard-page { max-width: 1500px; margin: 0 auto; padding: 14px 18px 22px; }
+.operator-welcome { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 14px; }
 .operator-eyebrow { display: flex; align-items: center; gap: 7px; color: var(--green-primary); font-size: 10px; font-weight: 700; letter-spacing: 1.1px; }
 .operator-eyebrow .q-icon { color: var(--green-muted); }
 .operator-welcome h1 { margin: 5px 0 2px; color: var(--green-dark); font-size: 27px; font-weight: 700; }
@@ -277,7 +277,7 @@ onBeforeUnmount(() => {
 .operator-task-meta span { display: inline-flex; align-items: center; gap: 4px; }
 .operator-task-meta .q-icon { color: var(--green-muted); font-size: 14px; }
 .operator-task-notes { margin-top: 9px; color: #657269; font-size: 10px; }
-.operator-empty-state { display: flex; min-height: 230px; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; color: #6c7970; text-align: center; }
+.operator-empty-state { display: flex; min-height: 130px; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 14px; color: #6c7970; text-align: center; }
 .operator-empty-state strong { display: flex; align-items: center; gap: 8px; color: #34443a; font-size: 14px; }
 .operator-empty-state strong .q-icon { color: var(--green-muted); font-size: 20px; }
 .operator-empty-state span { max-width: 360px; font-size: 11px; line-height: 1.5; }

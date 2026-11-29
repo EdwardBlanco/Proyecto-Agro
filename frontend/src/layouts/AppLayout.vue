@@ -7,8 +7,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuasar } from 'quasar'
 import { useAuthStore } from '@/stores/auth'
+import { useOfflineSyncStore } from '@/stores/offlineSync'
 import { canAccess, canManageNotificationActions } from '@/services/permissions'
-import { getRecord, getRecords } from '@/services/storage'
+import { consumeSanitizationNotice, getRecord, getRecords } from '@/services/storage'
 import {
   deleteNotification as deleteLocalNotification,
   isNotificationUnread,
@@ -17,6 +18,7 @@ import {
 import { getCurrentWeather, getWeatherCondition } from '@/services/weather'
 
 const auth = useAuthStore()
+const offlineSync = useOfflineSyncStore()
 const router = useRouter()
 const route = useRoute()
 const $q = useQuasar()
@@ -33,11 +35,13 @@ const links = [
   { title: 'Predios y lotes', icon: 'landscape', name: 'farms', module: 'farms', group: 'GESTIÓN AGRÍCOLA' },
   { title: 'Cultivos', icon: 'eco', name: 'crops', module: 'crops', group: 'GESTIÓN AGRÍCOLA' },
   { title: 'Insumos', icon: 'inventory_2', name: 'inputs', module: 'inputs', group: 'GESTIÓN AGRÍCOLA' },
+  { title: 'Calendario agrícola', icon: 'calendar_month', name: 'calendar', module: 'calendar', group: 'PRODUCCIÓN' },
   { title: 'Ciclos productivos', icon: 'autorenew', name: 'cycles', module: 'cycles', group: 'PRODUCCIÓN' },
   { title: 'Labores e incidencias', icon: 'event_note', name: 'activities', module: 'activities', group: 'PRODUCCIÓN' },
   { title: 'Semilleros', icon: 'spa', name: 'nurseries', module: 'nurseries', group: 'PRODUCCIÓN' },
   { title: 'Cosechas', icon: 'agriculture', name: 'harvests', module: 'harvests', group: 'PRODUCCIÓN' },
   { title: 'Telemetría', icon: 'sensors', name: 'telemetry', module: 'telemetry', group: 'MONITOREO' },
+  { title: 'Libro Oficial ICA', icon: 'verified_user', name: 'ica-book', module: 'ica-book', group: 'GERENCIA Y BPA' },
   { title: 'Usuarios y permisos', icon: 'groups', name: 'users', module: 'users', group: 'ADMINISTRACIÓN' }
 ]
 const visibleLinks = computed(() => links.filter((link) => canAccess(auth.currentUser, link.module)))
@@ -116,12 +120,45 @@ const weatherMessage = computed(() => {
 
 onMounted(() => {
   window.addEventListener('resize', updateViewportStatus)
+  offlineSync.initNetworkListeners()
   loadWeather()
+  const sanitizedMsg = consumeSanitizationNotice()
+  if (sanitizedMsg) {
+    $q.notify({
+      type: 'warning',
+      icon: 'build',
+      message: sanitizedMsg,
+      timeout: 5000
+    })
+  }
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', updateViewportStatus)
+  offlineSync.disposeNetworkListeners()
 })
+
+async function handleSyncNow() {
+  const result = await offlineSync.syncQueue()
+  if (result.synced > 0) {
+    $q.notify({
+      type: 'positive',
+      icon: 'cloud_done',
+      message: `${result.synced} ${result.synced === 1 ? 'registro sincronizado' : 'registros sincronizados'} correctamente.`
+    })
+  }
+}
+
+function toggleOfflineSimulation() {
+  offlineSync.toggleSimulatedOffline()
+  $q.notify({
+    type: offlineSync.effectiveOnline ? 'positive' : 'warning',
+    icon: offlineSync.effectiveOnline ? 'wifi' : 'cloud_off',
+    message: offlineSync.effectiveOnline
+      ? 'Conexión restablecida. Puedes sincronizar la cola local si hay pendientes.'
+      : 'Modo Offline simulado activo: los cambios se guardarán en la cola local.'
+  })
+}
 
 // Notificaciones visibles según el rol y los predios asignados al usuario
 const notifications = computed(() => {
@@ -266,6 +303,55 @@ async function openAllNotifications() {
               <button type="button" class="weather-retry-button" @click="loadWeather">Reintentar</button>
             </template>
             <q-tooltip>{{ weatherMessage }}</q-tooltip>
+          </div>
+          <div
+            class="sync-status-pill no-print"
+            :class="{
+              'sync-pill--online': offlineSync.effectiveOnline && offlineSync.pendingCount === 0,
+              'sync-pill--offline': !offlineSync.effectiveOnline || offlineSync.pendingCount > 0
+            }"
+            role="status"
+            aria-live="polite"
+          >
+            <q-icon
+              :name="!offlineSync.effectiveOnline ? 'cloud_off' : offlineSync.pendingCount > 0 ? 'sync_problem' : 'cloud_done'"
+              size="15px"
+            />
+            <span v-if="!offlineSync.effectiveOnline" class="sync-pill-label">
+              Modo Offline · {{ offlineSync.pendingCount }} registros en cola
+            </span>
+            <span v-else-if="offlineSync.pendingCount > 0" class="sync-pill-label">
+              En línea · {{ offlineSync.pendingCount }} registros en cola
+            </span>
+            <span v-else class="sync-pill-label">
+              En línea · Sincronizado
+            </span>
+            <q-btn
+              v-if="offlineSync.effectiveOnline && offlineSync.pendingCount > 0"
+              dense
+              unelevated
+              no-caps
+              size="sm"
+              color="warning"
+              text-color="dark"
+              icon="sync"
+              label="Sincronizar ahora"
+              :loading="offlineSync.isSyncing"
+              class="sync-now-btn"
+              @click="handleSyncNow"
+            />
+            <q-btn
+              flat
+              round
+              dense
+              size="xs"
+              :icon="offlineSync.simulatedOffline ? 'wifi' : 'wifi_off'"
+              class="sync-sim-toggle"
+              :aria-label="offlineSync.simulatedOffline ? 'Restaurar conexión' : 'Simular modo offline'"
+              @click="toggleOfflineSimulation"
+            >
+              <q-tooltip>{{ offlineSync.simulatedOffline ? 'Restaurar conexión en línea' : 'Simular desconexión (Modo Offline)' }}</q-tooltip>
+            </q-btn>
           </div>
           <div class="notification-anchor">
             <q-btn flat round dense icon="notifications_none" class="header-icon notification-trigger" aria-label="Notificaciones" :aria-expanded="notificationPopover" @click.stop="notificationPopover = !notificationPopover">
