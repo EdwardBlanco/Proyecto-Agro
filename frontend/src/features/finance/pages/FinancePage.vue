@@ -1,12 +1,11 @@
 <template>
-  <q-page class="q-pa-md">
-    <div v-if="!isAdminProductor" class="q-pa-md text-center">
-      <q-icon name="lock" size="xl" color="negative" />
-      <div class="text-h6 q-mt-md">Acceso Restringido</div>
+  <q-page class="page-content">
+    <div v-if="!isAdminProductor" class="text-center">
+      <div class="text-h6 q-mt-md"><q-icon class="decorative-inline-icon" name="lock" />Acceso Restringido</div>
       <div>No tienes permisos para ver información financiera.</div>
     </div>
 
-    <div v-else class="q-gutter-md">
+    <div v-else>
       <q-card flat bordered class="finance-panel-card">
         <q-card-section>
           <div class="text-h6 text-weight-bold" style="color: var(--green-dark)">Margen de Contribución Neto por Ciclo</div>
@@ -118,6 +117,7 @@ onMounted(async () => {
 .finance-kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
+  grid-auto-rows: 1fr;
   gap: 16px;
   align-items: stretch;
 }

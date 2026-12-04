@@ -1,6 +1,6 @@
 <template>
-  <q-page class="q-pa-md">
-    <div class="q-gutter-md">
+  <q-page class="page-content">
+    <div class="telemetry-stack">
       <q-card flat bordered class="telemetry-filter-card">
         <q-card-section class="row items-center justify-between q-col-gutter-md">
           <div class="col-12 col-md-6">
@@ -12,20 +12,38 @@
           <div class="col-12 col-sm-6 col-md-3">
             <q-select
               v-model="selectedUnidad"
-              :options="unidadesProductivas"
+              :options="searchableOptions.unidades ?? unidadesProductivas"
+              option-label="label"
+              option-value="value"
               label="Unidad Productiva"
               outlined
               dense
-            />
+              use-input
+              fill-input
+             
+              :input-debounce="0"
+              behavior="menu"
+              clearable
+              @filter="optionFilterHandlers.unidades"
+            ><template #no-option><q-item><q-item-section class="text-grey">Sin coincidencias</q-item-section></q-item></template></q-select>
           </div>
           <div class="col-12 col-sm-6 col-md-3">
             <q-select
               v-model="selectedCiclo"
-              :options="ciclosProductivos"
+              :options="searchableOptions.ciclos ?? ciclosProductivos"
+              option-label="label"
+              option-value="value"
               label="Ciclo Productivo"
               outlined
               dense
-            />
+              use-input
+              fill-input
+             
+              :input-debounce="0"
+              behavior="menu"
+              clearable
+              @filter="optionFilterHandlers.ciclos"
+            ><template #no-option><q-item><q-item-section class="text-grey">Sin coincidencias</q-item-section></q-item></template></q-select>
           </div>
         </q-card-section>
       </q-card>
@@ -133,6 +151,7 @@
 
 <script setup>
 import { ref, onMounted, watch } from 'vue';
+import { useOptionFilter } from '@/composables/useOptionFilter'
 import KpiCard from '@/components/KpiCard.vue';
 import StatusBadge from '@/components/StatusBadge.vue';
 import { fetchTelemetryData } from '@/services/api';
@@ -145,6 +164,10 @@ const ciclosProductivos = ref([
   { label: 'Ciclo Pimentón / Orellanas 2026-B', value: 1 },
   { label: 'Ciclo Apiario Norte 2026-B', value: 2 }
 ]);
+const { filteredOptions: searchableOptions, filterHandlers: optionFilterHandlers } = useOptionFilter(() => ({
+  unidades: unidadesProductivas.value,
+  ciclos: ciclosProductivos.value
+}))
 
 const selectedUnidad = ref(unidadesProductivas.value[0]);
 const selectedCiclo = ref(ciclosProductivos.value[0]);
@@ -198,6 +221,11 @@ watch([selectedUnidad, selectedCiclo], async () => {
 </script>
 
 <style scoped>
+.telemetry-stack {
+  display: grid;
+  gap: 12px;
+}
+
 .telemetry-filter-card,
 .telemetry-sector-card {
   border-color: var(--line);
@@ -209,6 +237,7 @@ watch([selectedUnidad, selectedCiclo], async () => {
 .telemetry-kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-auto-rows: 1fr;
   gap: 16px;
   align-items: stretch;
 }

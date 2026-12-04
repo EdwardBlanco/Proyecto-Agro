@@ -7,24 +7,23 @@
  * y persiste las demás entidades en storage.js.
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { useOptionFilter } from '@/composables/useOptionFilter'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuasar } from 'quasar'
 import { useAuthStore } from '@/stores/auth'
 import { canAccess, canManageNotificationActions, canWrite, visibleFarmIds } from '@/services/permissions'
 import { getRecord, getRecords, removeRecord, saveRecord } from '@/services/storage'
 import {
-  archiveNotification,
   deleteNotification,
-  isNotificationArchived,
   isNotificationUnread,
-  markNotificationRead,
-  unarchiveNotification
+  markNotificationRead
 } from '@/services/notifications'
 import { getAuthToken } from '@/services/api'
 import { changeFarmStatus, createFarm, fetchFarms, updateFarm } from '@/services/farms.service'
 import { changeUserStatus, createUser, fetchUsers, updateUser } from '@/services/users.service'
 import { entityConfig } from '@/features/records/config'
 import RecordFormField from '@/features/records/components/RecordFormField.vue'
+import CycleScheduleViews from '@/features/records/components/CycleScheduleViews.vue'
 import BackButton from '@/components/BackButton.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import KpiCard from '@/components/KpiCard.vue'
@@ -32,10 +31,13 @@ import ProgressBar from '@/components/ProgressBar.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import farmPlaceholder from '@/assets/farm-placeholder.svg'
 import lotPlaceholder from '@/assets/lot-placeholder.svg'
+import parcelIllustration from '@/assets/parcel-illustration.svg'
+import RecordDetailDialog from '@/features/records/components/RecordDetailDialog.vue'
 import { getResponsibleUsers } from '@/services/mock/users'
 import { formatDateTime } from '@/services/dates'
 import { harvestKilograms } from '@/services/production'
-import { isFieldVisible, validateConfiguredFields } from '@/features/records/validation'
+import { getActiveCarenciaForCycle } from '@/services/carencia'
+import { hasConsecutiveSpaces, isFieldVisible, validateConfiguredFields } from '@/features/records/validation'
 
 const route = useRoute()
 const router = useRouter()
@@ -51,6 +53,7 @@ const formFields = computed(() => {
   const isAdmin = auth.currentUser?.role === 'Admin'
   return config.value.fields
     .filter((field) => isAdmin ? field.key !== 'farms' : field.key !== 'farmId')
+    .filter((field) => isAdmin || field.key !== 'eppStatus')
     .filter((field) => !(field.key === 'password' && editing.value && !isAdmin))
     .map((field) => {
       if (field.key === 'role' && isAdmin) {
@@ -69,6 +72,8 @@ const formFields = computed(() => {
 const enumFilter = ref('')
 const telemetryFilters = ref({ farmId: '', lotId: '', variable: '', from: '', to: '' })
 const dialog = ref(false)
+const detailDialog = ref(false)
+const detailRecord = ref(null)
 const deleteDialog = ref(false)
 const deleteStep = ref(1)
 const deleteReady = ref(false)
@@ -78,28 +83,31 @@ const pendingDelete = ref(null)
 const editing = ref(null)
 const form = ref({})
 const formRef = ref(null)
+const CYCLES_VIEW_KEY = 'agrogestion.cycles.viewMode.v1'
+const cyclesViewMode = ref(['list', 'calendar', 'agenda'].includes(localStorage.getItem(CYCLES_VIEW_KEY))
+  ? localStorage.getItem(CYCLES_VIEW_KEY)
+  : 'list')
+
+watch(cyclesViewMode, (value) => {
+  try {
+    localStorage.setItem(CYCLES_VIEW_KEY, value)
+  } catch {
+    // Ignorar errores de almacenamiento
+  }
+})
+
+const tablePagination = ref({ page: 1, rowsPerPage: 20 })
 const activityStep = ref(1)
 const activityFieldGroups = [
-  { name: 1, title: 'Actividad y programación', caption: 'Relaciona la labor o incidencia con el ciclo y su fecha.', fields: ['cycleId', 'kind', 'type', 'date', 'time'] },
-  { name: 2, title: 'Ejecución y trazabilidad', caption: 'Registra recursos, productos aplicados y seguimiento disponible.', fields: ['description', 'inputIds', 'applicationType', 'applications', 'equipmentUsed', 'evidenceReferences', 'priority', 'correctiveAction', 'followUpDate', 'notes'] },
-  { name: 3, title: 'Responsables y estado', caption: 'Identifica al responsable, participantes y estado del registro.', fields: ['responsible', 'participants', 'status'] }
+  { name: 1, title: 'Seleccionar ciclo', caption: 'El ciclo productivo define el lote de trabajo.', fields: ['cycleId'] },
+  { name: 2, title: 'Labor o incidencia', caption: 'Describe el tipo de actividad, severidad o insumo ICA aplicado.', fields: ['kind', 'type', 'priority', 'inputId', 'dose', 'quantity', 'icaRegistration', 'preharvestIntervalDays', 'description', 'notes'] },
+  { name: 3, title: 'Responsable y seguimiento', caption: 'Asigna quién realizó el registro y su estado.', fields: ['responsible', 'date', 'status'] }
 ]
 const canEdit = computed(() => config.value.entity !== 'notifications' && canWrite(auth.currentUser, config.value.entity))
 const canAdd = computed(() => canEdit.value && config.value.entity !== 'telemetry')
-const fieldIsVisible = (field) => field.key !== 'otherCategory'
-  ? isFieldVisible(field, form.value)
-  : form.value.category === 'Otro'
-const visibleFormFields = computed(() => formFields.value.filter(fieldIsVisible))
-const formSections = computed(() => {
-  const sections = config.value.sections ?? [{ title: 'Información del registro', fields: config.value.fields.map((field) => field.key) }]
-  return sections.map((section) => ({
-    ...section,
-    fields: visibleFormFields.value.filter((field) => section.fields.includes(field.key))
-  })).filter((section) => section.fields.length)
-})
 const activityFieldsForStep = (step) => config.value.fields
   .filter((field) => activityFieldGroups[step - 1].fields.includes(field.key))
-  .filter(fieldIsVisible)
+  .filter((field) => isFieldVisible(field, form.value))
 
 const allRecords = computed(() => getRecords(config.value.entity))
 const allowedFarmIds = computed(() => visibleFarmIds(auth.currentUser))
@@ -128,12 +136,6 @@ function relatedFarmId(entity, item) {
  * Determina si un registro es visible para el usuario actual según visibleFarmIds().
  */
 function isVisible(item) {
-  if (auth.currentUser?.role === 'Operario') {
-    if (config.value.entity === 'activities') {
-      const identity = [auth.currentUser.id, auth.currentUser.name].filter(Boolean).map(String)
-      if (!identity.includes(String(item.responsible ?? '').trim())) return false
-    }
-  }
   if (!allowedFarmIds.value) return true
   const farmId = relatedFarmId(config.value.entity, item)
   if (farmId) return allowedFarmIds.value.includes(farmId)
@@ -147,7 +149,34 @@ function nameOf(entity, id) {
 const missingData = 'Sin datos registrados'
 
 function formatMetric(value) {
-  return Number(value).toLocaleString('es-CO', { maximumFractionDigits: 2 })
+  const rounded = roundValue(value, 2)
+  return rounded === null ? missingData : new Intl.NumberFormat('es-CO', { maximumFractionDigits: 2 }).format(rounded)
+}
+
+function roundValue(value, decimals = 1) {
+  if (value === null || value === undefined || (typeof value === 'string' && !value.trim())) return null
+  const number = typeof value === 'number' ? value : Number(String(value).replace(',', '.'))
+  if (!Number.isFinite(number)) return null
+  const factor = 10 ** decimals
+  const scaled = number * factor
+  if (!Number.isFinite(scaled)) return number
+  const rounded = Math.round(scaled + Number.EPSILON * Math.sign(scaled)) / factor
+  return Number.isFinite(rounded) ? rounded : null
+}
+
+function formatPercent(value) {
+  const rounded = roundValue(value, 1)
+  return rounded === null ? missingData : new Intl.NumberFormat('es-CO', { maximumFractionDigits: 1 }).format(rounded)
+}
+
+function lotCountLabel(value) {
+  const count = Number(value)
+  return `${formatMetric(count)} ${count === 1 ? 'lote' : 'lotes'}`
+}
+
+function activeCropCountLabel(value) {
+  const count = Number(value)
+  return `${formatMetric(count)} ${count === 1 ? 'cultivo activo' : 'cultivos activos'}`
 }
 
 function formatDateLabel(value) {
@@ -224,8 +253,6 @@ function displayRow(item) {
     row.farmsLabel = row.assignedFarmNames.join(', ') || missingData
     row.activeLabel = item.active === true ? 'Activo' : item.active === false ? 'Inactivo' : missingData
   }
-  if (config.value.entity === 'notifications') row.status = isNotificationArchived(item) ? 'Archivada' : item.status
-  if (config.value.entity === 'crops') row.emoji = item.emoji || '🌱'
   if (config.value.entity === 'inputs') row.emoji = item.emoji || '🧪'
   if (config.value.entity === 'farms') {
     const owner = getRecord('users', item.owner)
@@ -238,7 +265,6 @@ function displayRow(item) {
   }
   if (config.value.entity === 'cycles') {
     row.startDateLabel = item.startDate ? formatDateLabel(item.startDate) : missingData
-    row.estimatedEndDateLabel = item.estimatedEndDate ? formatDateLabel(item.estimatedEndDate) : missingData
     row.progress = item.progress ?? null
   }
   if (config.value.entity === 'activities') {
@@ -293,6 +319,8 @@ const rows = computed(() => {
 const filteredRows = computed(() => {
   return rows.value.filter((row) => {
     if (activeFarmId.value && row.farmId !== activeFarmId.value) return false
+    if (config.value.entity === 'cycles' && route.query.lotId && row.lotId !== String(route.query.lotId)) return false
+    if (config.value.entity === 'activities' && route.query.cycle && row.cycleId !== String(route.query.cycle)) return false
     if (enumFilter.value && filterField.value && row[filterField.value.key] !== enumFilter.value) return false
     if (config.value.entity !== 'telemetry') return true
     const filters = telemetryFilters.value
@@ -304,8 +332,8 @@ const filteredRows = computed(() => {
       (!filters.to || date <= filters.to)
   })
 })
-const hasFilters = computed(() => Boolean(activeFarmId.value || enumFilter.value || Object.values(telemetryFilters.value).some(Boolean)))
-const hasExplicitFilters = computed(() => Boolean(enumFilter.value || Object.values(telemetryFilters.value).some(Boolean)))
+const hasFilters = computed(() => Boolean(activeFarmId.value || route.query.lotId || route.query.cycle || enumFilter.value || Object.values(telemetryFilters.value).some(Boolean)))
+const hasExplicitFilters = computed(() => Boolean(route.query.lotId || route.query.cycle || enumFilter.value || Object.values(telemetryFilters.value).some(Boolean)))
 const invalidTelemetryRange = computed(() => telemetryFilters.value.from && telemetryFilters.value.to && telemetryFilters.value.from > telemetryFilters.value.to)
 const userColumns = computed(() => {
   const definitions = [
@@ -360,7 +388,6 @@ const cycleColumns = [
   ['lotName', 'Lote'],
   ['cropName', 'Cultivo'],
   ['startDateLabel', 'Fecha de inicio'],
-  ['estimatedEndDateLabel', 'Fecha estimada de finalización'],
   ['areaLabel', 'Área cultivada (HA)'],
   ['progress', 'Progreso'],
   ['status', 'Estado']
@@ -398,7 +425,7 @@ const columns = computed(() => {
   else if (config.value.entity === 'users') definitions = userColumns.value
   return [
     ...definitions.map(([name, label]) => ({ name, label, field: name, align: 'left', sortable: name !== 'farmsLabel' })),
-    { name: 'actions', label: 'Acciones', field: 'actions', align: 'right' }
+    { name: 'actions', label: 'Acciones', field: 'actions', align: 'center' }
   ]
 })
 
@@ -413,6 +440,13 @@ const filterField = computed(() => {
 const filterOptions = computed(() => (filterField.value?.options ?? [])
   .filter((option) => (typeof option === 'string' ? option : option?.value ?? option?.label) !== 'Otro')
   .map((option) => typeof option === 'string' ? ({ label: option, value: option }) : option))
+const { filteredOptions: searchableFilterOptions, filterHandlers: filterHandlers } = useOptionFilter(() => ({
+  enum: filterOptions.value,
+  telemetryFarms: telemetryFarmOptions.value,
+  telemetryLots: telemetryLotOptions.value,
+  telemetryVariables: ['Humedad del suelo', 'Temperatura', 'Precipitación', 'Humedad ambiental', 'pH']
+    .map((value) => ({ label: value, value }))
+}))
 const telemetryKpis = computed(() => {
   const readings = filteredRows.value
   const latest = mostRecentRecord(readings)
@@ -592,7 +626,6 @@ const harvestQualityDistribution = computed(() => {
   }
 })
 const isUnreadNotification = isNotificationUnread
-const isArchivedNotification = isNotificationArchived
 const notificationRowClass = (row) => isUnreadNotification(row) ? 'notification-unread-row' : 'notification-read-row'
 const relationOptions = (field) => {
   let records = getRecords(field.entity)
@@ -609,17 +642,6 @@ const fieldOptions = (field) => {
   if (field.type === 'ref') return relationOptions(field)
   if (field.type === 'users') return getResponsibleUsers(field.role, field.valueField)
   if (field.type === 'farms') return getRecords('farms').map((farm) => ({ label: farm.name, value: farm.id }))
-  if (field.type === 'application-products') {
-    const categories = {
-      Plaguicida: ['Agroquímico'],
-      Fertilizante: ['Fertilizante'],
-      Bioinsumo: ['Bioinsumo'],
-      Otro: []
-    }[form.value.applicationType]
-    return getRecords('inputs')
-      .filter((input) => !categories || categories.length === 0 || categories.includes(input.category))
-      .map((input) => ({ label: input.name, value: input.id }))
-  }
   if (field.key === 'role' && auth.currentUser?.role === 'Admin') {
     return (field.options || []).filter((role) => role !== 'SuperAdmin').map((role) => ({ label: role, value: role }))
   }
@@ -647,7 +669,108 @@ const lotAreaGuidance = computed(() => {
 })
 
 function formatArea(value) {
-  return new Intl.NumberFormat('es-CO', { maximumFractionDigits: 2 }).format(numericValue(value) || 0)
+  const rounded = roundValue(value, 2)
+  return rounded === null ? missingData : new Intl.NumberFormat('es-CO', { maximumFractionDigits: 2 }).format(rounded)
+}
+
+function farmOccupancy(farm) {
+  const totalArea = numericValue(farm?.area)
+  const occupiedArea = getRecords('lots')
+    .filter((lot) => lot.farmId === farm?.id)
+    .reduce((total, lot) => total + (Number.isFinite(numericValue(lot.area)) ? numericValue(lot.area) : 0), 0)
+  const percentage = totalArea > 0 ? (occupiedArea / totalArea) * 100 : 0
+  return {
+    occupiedArea,
+    percentage,
+    progress: Math.min(1, Math.max(0, percentage / 100))
+  }
+}
+
+function cyclesForLot(lot) {
+  return getRecords('cycles')
+    .filter((cycle) => cycle.lotId === lot?.id)
+    .sort((left, right) => String(right.startDate ?? '').localeCompare(String(left.startDate ?? '')))
+}
+
+function primaryLotCycle(lot) {
+  const cycles = cyclesForLot(lot)
+  return cycles.find((cycle) => cycle.status === 'En curso') ?? cycles[0] ?? null
+}
+
+function cycleProgress(cycle) {
+  if (!cycle || cycle.status === 'Planeado') return 0
+  if (cycle.status === 'Finalizado') return 1
+  const start = cycle.startDate ? new Date(`${cycle.startDate}T00:00:00`) : null
+  const end = cycle.estimatedEndDate ? new Date(`${cycle.estimatedEndDate}T00:00:00`) : null
+  if (start && end && Number.isFinite(start.getTime()) && Number.isFinite(end.getTime()) && end > start) {
+    const now = new Date()
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+    return Math.min(1, Math.max(0, (today - start) / (end - start)))
+  }
+  const recordedProgress = Number(cycle.progress)
+  if (cycle.progress !== null && cycle.progress !== undefined && cycle.progress !== '' && Number.isFinite(recordedProgress)) {
+    return Math.min(1, Math.max(0, recordedProgress > 1 ? recordedProgress / 100 : recordedProgress))
+  }
+  return 0.65
+}
+
+function lotYieldPercent(lot) {
+  const cycle = primaryLotCycle(lot)
+  if (cycle && Number(cycle.target) > 0) {
+    const produced = getRecords('harvests')
+      .filter((harvest) => harvest.cycleId === cycle.id)
+      .reduce((total, harvest) => total + harvestKilograms(harvest), 0)
+    return Math.min(100, Math.max(0, (produced / Number(cycle.target)) * 100))
+  }
+  return Math.round(cycleProgress(cycle) * 100)
+}
+
+function cycleDisplayName(lot) {
+  const cycle = primaryLotCycle(lot)
+  if (!cycle) return 'Sin ciclo activo'
+  const year = String(cycle.startDate ?? '').slice(0, 4)
+  return cycle.name || (year ? `Ciclo ${year}` : 'Ciclo productivo')
+}
+
+function compactCycleLabel(lot) {
+  const cycle = primaryLotCycle(lot)
+  if (!cycle) return 'Sin ciclo activo'
+  const year = String(cycle.startDate ?? '').slice(0, 4) || String(cycle.name ?? '').match(/\b20\d{2}\b/)?.[0]
+  return year ? `Ciclo ${year}` : cycleDisplayName(lot)
+}
+
+function toggleCardStatus(entity, row) {
+  const record = getRecord(entity, row.id)
+  if (!record) {
+    $q.notify({ type: 'negative', message: 'No se encontró el registro para actualizar.' })
+    return
+  }
+  const status = record.status === 'Activo' ? 'Inactivo' : 'Activo'
+  try {
+    saveRecord(entity, { ...record, status })
+    $q.notify({ type: 'positive', message: `${entity === 'farms' ? 'Predio' : 'Lote'} actualizado a ${status.toLocaleLowerCase('es-CO')}.` })
+  } catch (error) {
+    $q.notify({ type: 'negative', message: error instanceof Error ? error.message : 'No se pudo actualizar el estado.' })
+  }
+}
+
+function openLotCycles(lot) {
+  const cycle = primaryLotCycle(lot)
+  if (cycle) router.push({ name: 'cycle-detail', params: { id: cycle.id } })
+  else router.push({ name: 'cycles', query: { lotId: lot.id } })
+}
+
+function openLotActivity(lot, kind) {
+  const cycle = primaryLotCycle(lot)
+  if (!cycle) {
+    $q.notify({ type: 'warning', message: 'Registra primero un ciclo productivo para este lote.' })
+    return
+  }
+  router.push({ name: 'activities', query: { cycle: cycle.id, create: 'activity', kind } })
+}
+
+function createLotForFarm(farm) {
+  router.push({ name: 'lots', params: { farmId: farm.id }, query: { create: 'lot' } })
 }
 
 function telemetryBarHeight(reading, chart) {
@@ -687,6 +810,39 @@ watch(() => form.value.farmId, (farmId) => {
   if (form.value.lotId && getRecord('lots', form.value.lotId)?.farmId !== farmId) form.value.lotId = ''
 })
 
+watch(() => form.value.inputId, (inputId) => {
+  if (config.value.entity !== 'activities' || !inputId) return
+  const input = getRecord('inputs', inputId)
+  if (!input) return
+  if (input.preharvestIntervalDays !== undefined && input.preharvestIntervalDays !== null && input.preharvestIntervalDays !== '') {
+    form.value.preharvestIntervalDays = Number(input.preharvestIntervalDays)
+  }
+  if (input.icaRegistration && !form.value.icaRegistration) {
+    form.value.icaRegistration = input.icaRegistration
+  }
+})
+
+watch(() => [enumFilter.value, telemetryFilters.value.farmId, telemetryFilters.value.lotId, telemetryFilters.value.variable, telemetryFilters.value.from, telemetryFilters.value.to], () => {
+  tablePagination.value.page = 1
+})
+
+const activeCarenciaLock = computed(() => {
+  if (config.value.entity !== 'harvests' || !dialog.value || !form.value.cycleId) return null
+  return getActiveCarenciaForCycle(form.value.cycleId, form.value.date)
+})
+
+function clearAllFilters() {
+  enumFilter.value = ''
+  telemetryFilters.value = { farmId: '', lotId: '', variable: '', from: '', to: '' }
+  tablePagination.value.page = 1
+  if (route.query.lotId || route.query.cycle) {
+    const query = { ...route.query }
+    delete query.lotId
+    delete query.cycle
+    router.replace({ query })
+  }
+}
+
 function openCreate() {
   editing.value = null
   activityStep.value = 1
@@ -700,7 +856,7 @@ function openCreate() {
     }
   }
   if (config.value.entity === 'activities') {
-    initial.kind = 'Labor'
+    initial.kind = route.query.kind === 'Incidencia' ? 'Incidencia' : 'Labor'
     initial.responsible = auth.currentUser?.role === 'Operario'
       ? auth.currentUser.name
       : getResponsibleUsers('Operario', 'name')[0]?.value ?? ''
@@ -708,8 +864,19 @@ function openCreate() {
     initial.date = new Date().toISOString().slice(0, 10)
   }
   if (config.value.entity === 'cycles') initial.status = 'Planeado'
-  if (config.value.entity === 'nurseries') initial.status = 'En seguimiento'
-  if (config.value.entity === 'harvests') initial.quality = 'Sin clasificar'
+  if (config.value.entity === 'nurseries') {
+    initial.status = 'En seguimiento'
+    initial.quantity = 1
+    initial.responsible = auth.currentUser?.role === 'Operario'
+      ? auth.currentUser.name
+      : getResponsibleUsers('Operario', 'name')[0]?.value ?? ''
+  }
+  if (config.value.entity === 'harvests') {
+    initial.quality = 'Sin clasificar'
+    initial.responsible = auth.currentUser?.role === 'Operario'
+      ? auth.currentUser.name
+      : getResponsibleUsers('Operario', 'name')[0]?.value ?? ''
+  }
   if (config.value.entity === 'notifications') initial.status = 'Pendiente'
   if (config.value.entity === 'harvests' || config.value.entity === 'notifications') initial.date = new Date().toISOString().slice(0, 10)
   if (route.query.cycle && ['activities', 'nurseries', 'harvests'].includes(config.value.entity)) {
@@ -730,11 +897,15 @@ function openCreate() {
   dialog.value = true
 }
 
+function openDetail(row) {
+  detailRecord.value = getRecord(config.value.entity, row.id)
+  detailDialog.value = Boolean(detailRecord.value)
+}
+
 function openEdit(row) {
   editing.value = row.id
   activityStep.value = 1
   form.value = JSON.parse(JSON.stringify(getRecord(config.value.entity, row.id)))
-  if (config.value.entity === 'crops' && !form.value.emoji) form.value.emoji = '🌱'
   if (config.value.entity === 'inputs' && !form.value.emoji) form.value.emoji = '🧪'
   if (config.value.entity === 'users') {
     if (auth.currentUser?.role === 'Admin') {
@@ -756,12 +927,12 @@ function openEdit(row) {
  */
 function validateRelations() {
   const value = form.value
-  const validationValues = { ...value }
-  for (const field of config.value.fields.filter((item) => item.visibleWhen && !isFieldVisible(item, validationValues))) {
-    validationValues[field.key] = field.multiple ? [] : ''
-  }
-  validateConfiguredFields(visibleFormFields.value, validationValues)
-  for (const field of visibleFormFields.value.filter((item) => item.type === 'number' && value[item.key] !== '' && value[item.key] !== null && value[item.key] !== undefined)) {
+  const visibleFields = formFields.value.filter(
+    (field) => (field.key !== 'otherCategory' || value.category === 'Otro') && isFieldVisible(field, value)
+  )
+  validateConfiguredFields(visibleFields, value)
+
+  for (const field of config.value.fields.filter((item) => item.type === 'number' && value[item.key] !== '' && value[item.key] !== null && value[item.key] !== undefined)) {
     const number = Number(String(value[field.key]).replace(',', '.'))
     if (!Number.isFinite(number)) throw new Error(`${field.label} debe ser un número válido.`)
     if (field.integer && !Number.isInteger(number)) throw new Error(`${field.label} debe ser un número entero.`)
@@ -769,17 +940,34 @@ function validateRelations() {
     if (field.min !== undefined && number < field.min) throw new Error(`${field.label} no puede ser menor que ${field.min}.`)
     if (field.max !== undefined && number > field.max) throw new Error(`${field.label} no puede ser mayor que ${field.max}.`)
   }
-  for (const field of visibleFormFields.value) {
+  for (const field of visibleFields) {
     const fieldValue = value[field.key]
-    if (field.required && (fieldValue === '' || fieldValue === null || fieldValue === undefined || (Array.isArray(fieldValue) && fieldValue.length === 0))) throw new Error(`${field.label} es obligatorio.`)
+    if (typeof fieldValue === 'string' && field.type !== 'password' && hasConsecutiveSpaces(fieldValue)) {
+      throw new Error(`${field.label} no puede contener dobles espacios consecutivos.`)
+    }
+    if (field.required && (fieldValue === '' || fieldValue === null || fieldValue === undefined || (typeof fieldValue === 'string' && !fieldValue.trim()))) {
+      throw new Error(`${field.label} es obligatorio.`)
+    }
     if (field.maxLength && fieldValue && String(fieldValue).length > field.maxLength) throw new Error(`${field.label} no puede superar ${field.maxLength} caracteres.`)
     if (field.textOnly && fieldValue && !/^[\p{L}\p{M}\s.'-]+$/u.test(fieldValue)) throw new Error(`${field.label} solo puede contener texto.`)
+  }
+  if (config.value.entity === 'crops') {
+    const stagesList = String(value.stages ?? '').split(',').map((item) => item.trim()).filter(Boolean)
+    if (!stagesList.length) throw new Error('Ingresa al menos una etapa fenológica válida.')
   }
   if (config.value.entity === 'lots' && !getRecord('farms', value.farmId)) throw new Error('Selecciona un predio existente.')
   if (config.value.entity === 'lots') assertFarmAccess(value.farmId)
   if (config.value.entity === 'lots' && !getRecord('users', value.responsible)?.active) throw new Error('Selecciona un responsable activo para el lote.')
-  if (config.value.entity === 'inputs' && value.crops.some((cropId) => !getRecord('crops', cropId))) {
-    throw new Error('Selecciona cultivos existentes.')
+  if (config.value.entity === 'inputs') {
+    if (value.crops.some((cropId) => !getRecord('crops', cropId))) {
+      throw new Error('Selecciona cultivos existentes.')
+    }
+    if (value.category === 'Agroquímico' && !value.expirationDate) {
+      throw new Error('La fecha de vencimiento es obligatoria para agroquímicos.')
+    }
+    if (value.category === 'Agroquímico' && !String(value.icaRegistration ?? '').trim()) {
+      throw new Error('El Registro ICA es obligatorio para insumos agroquímicos.')
+    }
   }
   if (config.value.entity === 'cycles') {
     const lot = getRecord('lots', value.lotId)
@@ -794,20 +982,22 @@ function validateRelations() {
     const cycle = getRecord('cycles', value.cycleId)
     if (!cycle) throw new Error('Selecciona un ciclo productivo existente.')
     assertFarmAccess(cycle.farmId)
-    for (const inputId of value.inputIds ?? []) {
-      if (!getRecord('inputs', inputId)) throw new Error('Selecciona únicamente insumos existentes.')
+    if (value.kind === 'Incidencia' && !String(value.priority ?? '').trim()) {
+      throw new Error('Selecciona la severidad / prioridad de la incidencia.')
     }
-    const categoryByApplication = {
-      Plaguicida: ['Agroquímico'],
-      Fertilizante: ['Fertilizante'],
-      Bioinsumo: ['Bioinsumo']
-    }
-    for (const application of value.applications ?? []) {
-      const input = getRecord('inputs', application.inputId)
-      if (!input) throw new Error('Selecciona un producto aplicado existente.')
-      const expectedCategories = categoryByApplication[value.applicationType]
-      if (expectedCategories && !expectedCategories.includes(input.category)) {
-        throw new Error(`El producto seleccionado no corresponde al tipo de aplicación "${value.applicationType}".`)
+    if (value.inputId) {
+      const input = getRecord('inputs', value.inputId)
+      if (!input) throw new Error('Selecciona un insumo existente.')
+      if (!(numericValue(value.dose) > 0)) throw new Error('La dosis aplicada debe ser mayor que cero al registrar un insumo.')
+      if (!(numericValue(value.quantity) > 0)) throw new Error('La cantidad aplicada debe ser mayor que cero al registrar un insumo.')
+      if (value.preharvestIntervalDays === '' || value.preharvestIntervalDays === null || value.preharvestIntervalDays === undefined || numericValue(value.preharvestIntervalDays) < 0) {
+        throw new Error('Ingresa un periodo de carencia ICA válido (0 o más días).')
+      }
+      if (input.category === 'Agroquímico' && !String(value.icaRegistration || input.icaRegistration || '').trim()) {
+        throw new Error('El Registro ICA del producto es obligatorio para aplicaciones agroquímicas.')
+      }
+      if (input.expirationDate && value.date && input.expirationDate < value.date) {
+        throw new Error(`El insumo "${input.name}" está vencido desde ${formatDateLabel(input.expirationDate)} y no puede aplicarse.`)
       }
     }
   }
@@ -816,8 +1006,10 @@ function validateRelations() {
     if (value.cycleId) assertFarmAccess(getRecord('cycles', value.cycleId)?.farmId)
     if (value.sowingDate > new Date().toISOString().slice(0, 10)) throw new Error('La fecha de siembra no puede estar en el futuro.')
     if (value.cycleId && getRecord('cycles', value.cycleId)?.cropId !== value.cropId) throw new Error('El cultivo debe coincidir con el cultivo del ciclo asociado.')
+    if (value.germinationDate && value.sowingDate && value.germinationDate < value.sowingDate) throw new Error('La germinación no puede ser anterior a la siembra.')
+    if (value.transplantDate && value.sowingDate && value.transplantDate < value.sowingDate) throw new Error('El trasplante no puede ser anterior a la siembra.')
+    if (value.transplantDate && value.germinationDate && value.transplantDate < value.germinationDate) throw new Error('El trasplante no puede ser anterior a la germinación.')
     if (Number(value.germination) < 0 || Number(value.germination) > 100) throw new Error('La germinación debe estar entre 0 y 100 %.')
-    if ((value.quantity || value.unit) && (!Number(value.quantity) || !value.unit)) throw new Error('Indica una cantidad positiva y su unidad para el semillero.')
   }
   if (config.value.entity === 'harvests' && !getRecord('cycles', value.cycleId)) throw new Error('Selecciona un ciclo productivo existente.')
   if (config.value.entity === 'harvests') {
@@ -825,10 +1017,8 @@ function validateRelations() {
     assertFarmAccess(cycle.farmId)
     if (Number(value.quantity) <= 0) throw new Error('La cantidad cosechada debe ser mayor que cero.')
     if (value.date < cycle.startDate) throw new Error('La fecha de cosecha no puede ser anterior al inicio del ciclo.')
-    if (value.traceabilityCode && getRecords('harvests').some((item) =>
-      item.id !== editing.value &&
-      String(item.traceabilityCode ?? '').trim().toLowerCase() === String(value.traceabilityCode).trim().toLowerCase()
-    )) throw new Error('Ya existe una cosecha con ese código de trazabilidad.')
+    const carenciaLock = getActiveCarenciaForCycle(value.cycleId, value.date)
+    if (carenciaLock) throw new Error(carenciaLock.message)
   }
   if (config.value.entity === 'telemetry') {
     const lot = getRecord('lots', value.lotId)
@@ -849,10 +1039,6 @@ function validateRelations() {
     if (editing.value === auth.currentUser?.id && value.active === false) {
       throw new Error('No puedes desactivar tu propia cuenta.')
     }
-  }
-  if (config.value.entity === 'users' && Array.isArray(value.farms)) {
-    if (new Set(value.farms).size !== value.farms.length) throw new Error('No repitas un predio en las asignaciones del usuario.')
-    if (value.farms.some((farmId) => !getRecord('farms', farmId))) throw new Error('Selecciona únicamente predios existentes.')
   }
   if (config.value.entity === 'lots') {
     const farm = getRecord('farms', value.farmId)
@@ -877,32 +1063,20 @@ function validateRelations() {
  */
 async function submitForm() {
   const valid = await formRef.value?.validate()
-  if (!valid) return
+  if (!valid) {
+    $q.notify({ type: 'warning', message: 'Revisa los campos obligatorios o corrige los errores marcados antes de guardar.' })
+    return
+  }
   try {
     validateRelations()
     const value = { ...form.value }
-    for (const field of config.value.fields.filter((item) => item.visibleWhen && !isFieldVisible(item, value))) {
-      value[field.key] = field.multiple ? [] : ''
+    for (const [key, fieldValue] of Object.entries(value)) {
+      if (typeof fieldValue === 'string' && key !== 'password') {
+        value[key] = fieldValue.trim()
+      }
     }
-    for (const field of visibleFormFields.value.filter((item) => item.type === 'number')) {
+    for (const field of config.value.fields.filter((item) => item.type === 'number')) {
       if (value[field.key] !== '' && value[field.key] !== null && value[field.key] !== undefined) value[field.key] = Number(String(value[field.key]).replace(',', '.'))
-    }
-    if (Array.isArray(value.applications)) {
-      value.applications = value.applications.map((application) => ({
-        ...application,
-        quantity: application.quantity === '' ? '' : Number(String(application.quantity).replace(',', '.')),
-        dose: application.dose === '' ? '' : Number(String(application.dose).replace(',', '.')),
-        ...(application.preharvestIntervalDays !== '' ? { preharvestIntervalDays: Number(application.preharvestIntervalDays) } : {}),
-        ...(application.reentryIntervalDays !== '' ? { reentryIntervalDays: Number(application.reentryIntervalDays) } : {})
-      }))
-    }
-    if (config.value.entity === 'activities') {
-      value.inputIds = [...new Set([...(value.inputIds ?? []), ...(value.applications ?? []).map((application) => application.inputId).filter(Boolean)])]
-    }
-    if (Array.isArray(value.trainingRecords)) {
-      value.trainingRecords = value.trainingRecords.filter((training) =>
-        [training.title, training.date, training.provider].some((item) => String(item ?? '').trim())
-      )
     }
     if (config.value.entity === 'telemetry') value.simulated = true
     if (config.value.entity === 'crops') {
@@ -922,11 +1096,6 @@ async function submitForm() {
       }
       saved = saveRecord('users', { ...value, id: editing.value })
     } else if (config.value.entity === 'users') {
-      if (value.role !== 'Operario') {
-        value.eppStatus = ''
-        value.eppDeliveredAt = ''
-        value.trainingRecords = []
-      }
       saved = editing.value
         ? await updateUser(editing.value, value)
         : await createUser(value)
@@ -982,28 +1151,6 @@ function markNotificationReadInList(notification) {
     const storedNotification = getRecord('notifications', notification.id)
     if (!storedNotification) throw new Error('La notificación ya no está disponible.')
     markNotificationRead(storedNotification)
-  } catch (error) {
-    $q.notify({ type: 'negative', message: error.message })
-  }
-}
-
-function archiveNotificationInList(notification) {
-  if (!canManageNotificationActions(auth.currentUser)) return
-  try {
-    const storedNotification = getRecord('notifications', notification.id)
-    if (!storedNotification) throw new Error('La notificación ya no está disponible.')
-    archiveNotification(storedNotification)
-  } catch (error) {
-    $q.notify({ type: 'negative', message: error.message })
-  }
-}
-
-function unarchiveNotificationInList(notification) {
-  if (!canManageNotificationActions(auth.currentUser)) return
-  try {
-    const storedNotification = getRecord('notifications', notification.id)
-    if (!storedNotification) throw new Error('La notificación ya no está disponible.')
-    unarchiveNotification(storedNotification)
   } catch (error) {
     $q.notify({ type: 'negative', message: error.message })
   }
@@ -1119,30 +1266,79 @@ async function syncRemoteUsersIfNeeded() {
   }
 }
 
-watch(() => [route.name, route.params.farmId, route.query.cycle], () => {
+watch(() => [route.name, route.params.farmId, route.query.cycle, route.query.create, route.query.kind, route.query.detailId, route.query.editId, route.query.deleteId], () => {
   enumFilter.value = ''
+  tablePagination.value.page = 1
   syncRemoteUsersIfNeeded()
+  if (config.value.entity === 'lots') {
+    const actionKey = ['detailId', 'editId', 'deleteId'].find((key) => typeof route.query[key] === 'string')
+    if (actionKey) {
+      const target = getRecord('lots', route.query[actionKey])
+      const isAuthorized = actionKey === 'detailId' || canEdit.value
+      if (!target || !isVisible(target) || (activeFarmId.value && target.farmId !== activeFarmId.value)) {
+        $q.notify({ type: 'negative', message: 'No se encontró el lote o no tienes acceso a este registro.' })
+      } else if (!isAuthorized) {
+        $q.notify({ type: 'negative', message: 'No tienes permiso para realizar esta acción sobre el lote.' })
+      } else if (actionKey === 'detailId') {
+        openDetail(target)
+      } else if (actionKey === 'editId') {
+        openEdit(target)
+      } else {
+        confirmDelete(target)
+      }
+      const query = { ...route.query }
+      delete query[actionKey]
+      router.replace({ query })
+      return
+    }
+  }
+  const createIntent = route.query.create
+  if ((createIntent === 'lot' && config.value.entity === 'lots') || (createIntent === 'activity' && config.value.entity === 'activities')) {
+    openCreate()
+    const query = { ...route.query }
+    delete query.create
+    delete query.kind
+    router.replace({ query })
+  }
 }, { immediate: true })
 </script>
 
 <template>
   <q-page class="page-content records-page">
     <div v-if="activeFarmId" class="records-breadcrumb-row">
-      <q-breadcrumbs separator="chevron_right" class="records-breadcrumbs">
+      <BackButton :to="{ name: 'farms' }" label="Volver a Predios" />
+      <q-breadcrumbs separator-icon="chevron_right" class="records-breadcrumbs">
         <q-breadcrumbs-el label="Predios" :to="{ name: 'farms' }" />
         <q-breadcrumbs-el :label="activeFarm?.name ?? 'Predio'" />
       </q-breadcrumbs>
-      <BackButton label="Volver a Predios" :to="{ name: 'farms' }" />
     </div>
     <q-card flat bordered class="records-card" :class="{ 'telemetry-records-card': config.entity === 'telemetry' }">
       <div class="records-toolbar">
         <q-btn v-if="canAdd" color="primary" unelevated rounded no-caps icon="add" class="records-add-button" :label="`Nuevo ${config.singular}`" @click="openCreate" />
         <div class="records-filter-controls" :class="{ 'records-filter-controls-telemetry': config.entity === 'telemetry' }">
-          <label v-if="filterField && config.entity !== 'telemetry'" class="records-filter-control"><span>Filtra por {{ filterField.label.toLocaleLowerCase() }}.</span><q-select v-model="enumFilter" dense outlined clearable hide-bottom-space emit-value map-options :options="filterOptions" :placeholder="`Todos · ${filterField.label.toLocaleLowerCase()}`" :aria-label="`Filtrar por ${filterField.label.toLocaleLowerCase()}`" /></label>
+          <label v-if="filterField && config.entity !== 'telemetry'" class="records-filter-control"><span>Filtra por {{ filterField.label.toLocaleLowerCase() }}.</span><q-select v-model="enumFilter" dense outlined clearable hide-bottom-space emit-value map-options option-label="label" option-value="value" use-input fill-input :input-debounce="0" behavior="menu" :options="searchableFilterOptions.enum ?? filterOptions" :placeholder="`Todos · ${filterField.label.toLocaleLowerCase()}`" :aria-label="`Filtrar por ${filterField.label.toLocaleLowerCase()}`" @filter="filterHandlers.enum"><template #no-option><q-item><q-item-section class="text-grey">Sin coincidencias</q-item-section></q-item></template></q-select></label>
+          <div v-if="config.entity === 'cycles'" class="cycles-view-switcher">
+            <span class="cycles-view-label">Vista del módulo</span>
+            <q-btn-toggle
+              v-model="cyclesViewMode"
+              unelevated
+              no-caps
+              dense
+              toggle-color="primary"
+              color="white"
+              text-color="grey-8"
+              :options="[
+                { label: 'Listado', value: 'list', icon: 'view_list' },
+                { label: 'Calendario', value: 'calendar', icon: 'calendar_month' },
+                { label: 'Agenda', value: 'agenda', icon: 'view_agenda' }
+              ]"
+              class="cycles-view-toggle"
+            />
+          </div>
           <template v-if="config.entity === 'telemetry'">
-            <label class="records-filter-control"><span>Filtra por predio.</span><q-select v-model="telemetryFilters.farmId" dense outlined clearable hide-bottom-space emit-value map-options :options="telemetryFarmOptions" placeholder="Todos los predios" aria-label="Filtrar por predio" @update:model-value="telemetryFilters.lotId = ''" /></label>
-            <label class="records-filter-control"><span>Filtra por lote.</span><q-select v-model="telemetryFilters.lotId" dense outlined clearable hide-bottom-space emit-value map-options :options="telemetryLotOptions" placeholder="Todos los lotes" aria-label="Filtrar por lote" /></label>
-            <label class="records-filter-control"><span>Filtra por tipo de medición.</span><q-select v-model="telemetryFilters.variable" dense outlined clearable hide-bottom-space emit-value map-options :options="['Humedad del suelo', 'Temperatura', 'Precipitación', 'Humedad ambiental', 'pH'].map(value => ({ label: value, value }))" placeholder="Todas las variables" aria-label="Filtrar por variable" /></label>
+            <label class="records-filter-control"><span>Filtra por predio.</span><q-select v-model="telemetryFilters.farmId" dense outlined clearable hide-bottom-space emit-value map-options option-label="label" option-value="value" use-input fill-input :input-debounce="0" behavior="menu" :options="searchableFilterOptions.telemetryFarms ?? telemetryFarmOptions" placeholder="Todos los predios" aria-label="Filtrar por predio" @filter="filterHandlers.telemetryFarms" @update:model-value="telemetryFilters.lotId = ''"><template #no-option><q-item><q-item-section class="text-grey">Sin coincidencias</q-item-section></q-item></template></q-select></label>
+            <label class="records-filter-control"><span>Filtra por lote.</span><q-select v-model="telemetryFilters.lotId" dense outlined clearable hide-bottom-space emit-value map-options option-label="label" option-value="value" use-input fill-input :input-debounce="0" behavior="menu" :options="searchableFilterOptions.telemetryLots ?? telemetryLotOptions" placeholder="Todos los lotes" aria-label="Filtrar por lote" @filter="filterHandlers.telemetryLots"><template #no-option><q-item><q-item-section class="text-grey">Sin coincidencias</q-item-section></q-item></template></q-select></label>
+            <label class="records-filter-control"><span>Filtra por tipo de medición.</span><q-select v-model="telemetryFilters.variable" dense outlined clearable hide-bottom-space emit-value map-options option-label="label" option-value="value" use-input fill-input :input-debounce="0" behavior="menu" :options="searchableFilterOptions.telemetryVariables" placeholder="Todas las variables" aria-label="Filtrar por variable" @filter="filterHandlers.telemetryVariables"><template #no-option><q-item><q-item-section class="text-grey">Sin coincidencias</q-item-section></q-item></template></q-select></label>
             <label class="records-filter-control"><span>Lecturas desde esta fecha.</span><q-input v-model="telemetryFilters.from" type="date" dense outlined hide-bottom-space placeholder="Fecha inicial" aria-label="Fecha desde" /></label>
             <label class="records-filter-control"><span>Lecturas hasta esta fecha.</span><q-input v-model="telemetryFilters.to" type="date" dense outlined hide-bottom-space placeholder="Fecha final" aria-label="Fecha hasta" /></label>
           </template>
@@ -1234,13 +1430,22 @@ watch(() => [route.name, route.params.farmId, route.query.cycle], () => {
           <KpiCard v-for="metric in userKpis" :key="metric.title" v-bind="metric" />
         </div>
       </section>
+      <CycleScheduleViews
+        v-if="config.entity === 'cycles' && cyclesViewMode !== 'list'"
+        :mode="cyclesViewMode"
+        :cycles="filteredRows"
+        :can-add-cycle="canAdd"
+        @create-cycle="openCreate"
+        @clear-filters="clearAllFilters"
+      />
       <q-table
-        v-if="!useVisualCards"
+        v-if="!useVisualCards && !(config.entity === 'cycles' && cyclesViewMode !== 'list')"
         :rows="filteredRows"
         :columns="columns"
         row-key="id"
         flat
-        :rows-per-page-options="[10, 25, 50]"
+        v-model:pagination="tablePagination"
+        :rows-per-page-options="[20, 10, 50, 0]"
         rows-per-page-label="Registros por página"
         :pagination-label="tablePaginationLabel"
         no-data-label="No hay registros para mostrar"
@@ -1297,18 +1502,18 @@ watch(() => [route.name, route.params.farmId, route.query.cycle], () => {
         </template>
         <template #body-cell-actions="props">
           <q-td :props="props" class="action-cell">
-            <template v-if="config.entity === 'notifications' && canManageNotificationActions(auth.currentUser)">
-              <q-btn flat round dense icon="done" color="primary" aria-label="Marcar como leída" :disable="!isUnreadNotification(props.row)" @click="markNotificationReadInList(props.row)"><q-tooltip>Marcar como leída</q-tooltip></q-btn>
-              <q-btn v-if="isArchivedNotification(props.row)" flat round dense icon="unarchive" color="primary" aria-label="Desarchivar notificación" @click="unarchiveNotificationInList(props.row)"><q-tooltip>Desarchivar</q-tooltip></q-btn>
-              <q-btn v-else flat round dense icon="archive" color="primary" aria-label="Archivar notificación" @click="archiveNotificationInList(props.row)"><q-tooltip>Archivar</q-tooltip></q-btn>
-              <q-btn flat round dense icon="delete_outline" color="negative" aria-label="Eliminar notificación" @click="confirmDelete(props.row)"><q-tooltip>Eliminar</q-tooltip></q-btn>
-            </template>
-            <template v-else>
-              <q-btn v-if="config.entity === 'cycles'" flat round dense icon="open_in_new" color="primary" aria-label="Ver seguimiento" :to="{ name: 'cycle-detail', params: { id: props.row.id } }"><q-tooltip>Ver seguimiento</q-tooltip></q-btn>
-              <q-btn v-if="canEdit && !props.row.deletedAt" flat round dense icon="edit" color="primary" aria-label="Editar registro" @click="openEdit(props.row)"><q-tooltip>Editar</q-tooltip></q-btn>
-              <q-separator v-if="canEdit && !props.row.deletedAt" vertical class="action-delete-separator" />
-              <q-btn v-if="canEdit && !props.row.deletedAt" flat round dense icon="delete_outline" color="negative" aria-label="Eliminar registro" @click="confirmDelete(props.row)"><q-tooltip>Eliminar</q-tooltip></q-btn>
-            </template>
+            <div class="action-cell-group">
+              <template v-if="config.entity === 'notifications'">
+                <q-btn v-if="isUnreadNotification(props.row)" flat round dense icon="done" color="primary" aria-label="Marcar como leída" @click="markNotificationReadInList(props.row)"><q-tooltip>Marcar como leída</q-tooltip></q-btn>
+                <q-btn flat round dense icon="delete_outline" color="negative" aria-label="Eliminar notificación" @click="confirmDelete(props.row)"><q-tooltip>Eliminar</q-tooltip></q-btn>
+              </template>
+              <template v-else>
+                <q-btn v-if="config.entity === 'cycles'" flat round dense icon="open_in_new" color="primary" aria-label="Ver seguimiento" :to="{ name: 'cycle-detail', params: { id: props.row.id } }"><q-tooltip>Ver seguimiento</q-tooltip></q-btn>
+                <q-btn v-if="canEdit && !props.row.deletedAt" flat round dense icon="edit" color="primary" aria-label="Editar registro" @click="openEdit(props.row)"><q-tooltip>Editar</q-tooltip></q-btn>
+                <q-separator v-if="canEdit && !props.row.deletedAt" vertical class="action-delete-separator" />
+                <q-btn v-if="canEdit && !props.row.deletedAt" flat round dense icon="delete_outline" color="negative" aria-label="Eliminar registro" @click="confirmDelete(props.row)"><q-tooltip>Eliminar</q-tooltip></q-btn>
+              </template>
+            </div>
           </q-td>
         </template>
         <template #no-data>
@@ -1352,83 +1557,179 @@ watch(() => [route.name, route.params.farmId, route.query.cycle], () => {
             :create-label="emptyStateInfo.createLabel || 'Crear registro'"
             @create="openCreate"
           />
-          <div v-else class="full-width empty-state table-empty"><q-icon name="inventory_2" /><strong>{{ hasFilters ? 'No encontramos resultados' : 'Todavía no hay registros' }}</strong><span>{{ hasFilters ? 'Prueba con otros filtros.' : 'Cuando agregues información, aparecerá aquí.' }}</span></div>
+          <EmptyState
+            v-else-if="hasFilters"
+            class="full-width"
+            emoji="🔍"
+            message="No encontramos resultados con los filtros actuales."
+            subtext="Limpia o ajusta los filtros aplicados para volver a ver los registros."
+            :can-create="true"
+            create-label="Limpiar filtros"
+            @create="clearAllFilters"
+          />
+          <EmptyState
+            v-else
+            class="full-width"
+            emoji="📋"
+            message="Todavía no hay registros."
+            subtext="Cuando agregues información, aparecerá aquí."
+            :can-create="canAdd"
+            :create-label="`Nuevo ${config.singular}`"
+            @create="openCreate"
+          />
         </template>
       </q-table>
-      <div v-if="filteredRows.length" class="row q-col-gutter-md record-card-grid" :class="{ 'record-card-grid-always': useVisualCards }" aria-label="Registros">
-        <div v-for="row in filteredRows" :key="row.id" :class="['lots', 'inputs', 'crops'].includes(config.entity) ? 'col-12 col-md-6 col-lg-4' : 'col-12 col-sm-6 col-md-4 col-lg-3'">
+      <div v-if="filteredRows.length && !(config.entity === 'cycles' && cyclesViewMode !== 'list')" class="record-card-grid" :class="[!useVisualCards && 'row q-col-gutter-md', { 'record-card-grid-always': useVisualCards, 'record-card-grid--lots': config.entity === 'lots' }]" aria-label="Registros">
+        <div v-for="row in filteredRows" :key="row.id" :class="useVisualCards ? '' : config.entity === 'lots' ? 'col-12 col-sm-6 col-md-4 col-lg-4' : 'col-12 col-sm-6 col-md-4 col-lg-3'">
           <q-card flat bordered class="record-mobile-card" :class="{ 'farm-compact-card': config.entity === 'farms', 'lot-compact-card': config.entity === 'lots' }">
             <template v-if="config.entity === 'farms'">
-              <q-card-section class="compact-card-heading">
-                <img class="compact-card-placeholder" :src="farmPlaceholder" alt="" />
-                <div class="compact-card-title">
-                  <h2>{{ row.name || missingData }}</h2>
-                  <p><q-icon name="place" />{{ row.municipality || missingData }}, {{ row.department || missingData }}</p>
-                </div>
+              <div class="record-card-image-wrap">
+                <img class="record-card-cover" :src="row.image || farmPlaceholder" :alt="`Predio ${row.name}`" />
                 <StatusBadge :status="row.status" />
-              </q-card-section>
-              <div class="compact-card-metrics farm-compact-metrics">
-                <div><span>Área</span><strong>{{ row.area !== null && row.area !== undefined && row.area !== '' ? `${formatArea(row.area)} HA` : missingData }}</strong></div>
-                <div><span>Lotes asociados</span><strong>{{ row.lotsCount }}</strong></div>
-                <div><span>Cultivos activos</span><strong>{{ row.activeCropsCount }}</strong></div>
               </div>
-              <q-card-actions class="compact-card-actions">
-                <q-btn flat round dense icon="grid_view" color="primary" aria-label="Gestionar lotes" :to="{ name: 'lots', params: { farmId: row.id } }"><q-tooltip>Gestionar lotes</q-tooltip></q-btn>
-                <q-btn v-if="canEdit" flat round dense icon="edit" color="primary" aria-label="Editar predio" @click="openEdit(row)"><q-tooltip>Editar</q-tooltip></q-btn>
-                <q-btn v-if="canEdit" flat round dense icon="delete_outline" color="negative" aria-label="Eliminar predio" @click="confirmDelete(row)"><q-tooltip>Eliminar</q-tooltip></q-btn>
+              <q-card-section class="dashboard-card-heading farm-dashboard-heading">
+                <div class="dashboard-card-title-row">
+                  <h2 :title="row.name || missingData">{{ row.name || missingData }}</h2>
+                  <q-chip dense class="dashboard-card-region-chip" :title="row.department || missingData">{{ row.department || 'Región' }}</q-chip>
+                </div>
+                <p :title="`${row.municipality || missingData}, ${row.department || missingData}`"><q-icon name="place" />{{ row.municipality || missingData }}, {{ row.department || missingData }}</p>
+              </q-card-section>
+              <q-expansion-item dense expand-separator default-opened label="Métricas y progreso" class="dashboard-card-expansion">
+                <div class="dashboard-card-expansion-content">
+                  <div class="dashboard-card-metrics farm-dashboard-metrics">
+                    <div class="dashboard-metric-card farm-area-metric">
+                      <div class="dashboard-metric-main">
+                        <div class="dashboard-metric-copy"><strong>{{ row.area !== null && row.area !== undefined && row.area !== '' ? `${formatArea(row.area)} HA` : missingData }}</strong><span>Área total</span></div>
+                        <img :src="parcelIllustration" alt="" aria-hidden="true" class="dashboard-parcel-icon" />
+                      </div>
+                      <small><q-icon name="event" /><span>{{ lotCountLabel(row.lotsCount) }}</span></small>
+                    </div>
+                    <div class="dashboard-metric-card farm-occupancy-metric">
+                      <div class="dashboard-metric-main">
+                        <div class="dashboard-metric-primary"><strong>{{ formatPercent(farmOccupancy(row).percentage) }}%</strong><q-linear-progress rounded size="6px" :value="farmOccupancy(row).progress" color="primary" track-color="grey-3" /><span>Ocupación est.</span></div>
+                      </div>
+                      <small><q-icon name="eco" /><span>{{ activeCropCountLabel(row.activeCropsCount) }}</span></small>
+                    </div>
+                  </div>
+                  <div class="dashboard-card-progress">
+                    <div><span>Ocupación del predio</span><strong>{{ formatPercent(farmOccupancy(row).percentage) }}%</strong></div>
+                    <q-linear-progress rounded size="8px" :value="farmOccupancy(row).progress" color="primary" track-color="grey-3" />
+                  </div>
+                </div>
+              </q-expansion-item>
+              <q-card-actions class="dashboard-card-actions">
+                <q-btn outline no-caps icon-right="open_in_new" label="Ver detalles" class="dashboard-card-view-btn" @click="openDetail(row)" />
+                <div class="dashboard-card-action-group">
+                  <q-btn flat round dense icon="more_vert" aria-label="Más acciones del predio" class="dashboard-card-icon-btn">
+                    <q-menu anchor="bottom right" self="top right">
+                      <q-list dense style="min-width: 210px">
+                        <q-item clickable v-close-popup @click="router.push({ name: 'lots', params: { farmId: row.id } })"><q-item-section avatar><q-icon name="grid_view" /></q-item-section><q-item-section>Ver lotes del predio</q-item-section></q-item>
+                        <q-item v-if="canAdd" clickable v-close-popup @click="createLotForFarm(row)"><q-item-section avatar><q-icon name="add" /></q-item-section><q-item-section>Crear lote aquí</q-item-section></q-item>
+                        <q-separator v-if="canAdd || canEdit" />
+                        <q-item v-if="canEdit" clickable v-close-popup @click="toggleCardStatus('farms', row)"><q-item-section avatar><q-icon name="sync_alt" /></q-item-section><q-item-section>Cambiar a {{ row.status === 'Activo' ? 'Inactivo' : 'Activo' }}</q-item-section></q-item>
+                      </q-list>
+                    </q-menu>
+                  </q-btn>
+                  <q-btn v-if="canEdit" flat round dense icon="edit" color="primary" aria-label="Editar predio" class="dashboard-card-icon-btn" @click="openEdit(row)" />
+                  <q-btn v-if="canEdit" flat round dense icon="delete_outline" color="negative" aria-label="Eliminar predio" class="dashboard-card-icon-btn" @click="confirmDelete(row)" />
+                </div>
               </q-card-actions>
             </template>
             <template v-else-if="config.entity === 'lots'">
-              <q-card-section class="compact-card-heading">
-                <img class="compact-card-placeholder" :src="lotPlaceholder" alt="" />
-                <div class="compact-card-title">
-                  <h2>{{ row.name || missingData }}</h2>
-                  <p><q-icon name="landscape" />{{ row.farmName && row.farmName !== '—' ? row.farmName : missingData }}</p>
-                </div>
+              <div class="record-card-image-wrap">
+                <img class="record-card-cover" :src="row.image || lotPlaceholder" :alt="`Lote ${row.name}`" />
                 <StatusBadge :status="row.status" />
-              </q-card-section>
-              <div class="compact-card-metrics lot-compact-metrics">
-                <div><span>Área</span><strong>{{ row.area !== null && row.area !== undefined && row.area !== '' ? `${formatArea(row.area)} HA` : missingData }}</strong></div>
-                <div><span>Cultivo</span><strong>{{ row.cropName || missingData }}</strong></div>
-                <div class="compact-metric-wide"><span>Ciclo productivo</span><strong>{{ row.cycleName || missingData }}</strong></div>
               </div>
+              <q-card-section class="dashboard-card-heading lot-dashboard-heading">
+                <div class="dashboard-card-title-row">
+                  <h2 :title="row.name || missingData">{{ row.name || missingData }}</h2>
+                  <q-chip dense class="dashboard-card-cycle-chip" icon="autorenew" :title="cycleDisplayName(row)">{{ cycleDisplayName(row) }}</q-chip>
+                </div>
+                <p :title="row.farmName && row.farmName !== '—' ? row.farmName : missingData"><q-icon name="landscape" />{{ row.farmName && row.farmName !== '—' ? row.farmName : missingData }}</p>
+              </q-card-section>
+              <q-expansion-item dense expand-separator default-opened label="Métricas y progreso" class="dashboard-card-expansion">
+                <div class="dashboard-card-expansion-content">
+                  <div class="dashboard-card-metrics lot-dashboard-metrics">
+                    <div class="dashboard-metric-card lot-area-metric">
+                      <div class="dashboard-metric-main">
+                        <div class="dashboard-metric-copy"><strong>{{ row.area !== null && row.area !== undefined && row.area !== '' ? `${formatArea(row.area)} HA` : missingData }}</strong><span>Área total</span></div>
+                        <img :src="parcelIllustration" alt="" aria-hidden="true" class="dashboard-parcel-icon" />
+                      </div>
+                      <small><q-icon name="event" /><span :title="cycleDisplayName(row)">{{ compactCycleLabel(row) }}</span></small>
+                    </div>
+                    <div class="dashboard-metric-card lot-yield-metric">
+                      <div class="dashboard-metric-main">
+                        <div class="dashboard-metric-primary"><strong>{{ formatPercent(lotYieldPercent(row)) }}%</strong><q-linear-progress rounded size="6px" :value="lotYieldPercent(row) / 100" color="primary" track-color="grey-3" /><span>Rendimiento est.</span></div>
+                      </div>
+                      <small><q-icon name="eco" /><span :title="row.cropName || missingData">{{ row.cropName || missingData }}</span></small>
+                    </div>
+                  </div>
+                  <div class="dashboard-card-progress lot-cycle-progress">
+                    <div><span>Progreso de ciclo</span><strong>{{ formatPercent(cycleProgress(primaryLotCycle(row)) * 100) }}%</strong></div>
+                    <q-linear-progress rounded size="8px" :value="cycleProgress(primaryLotCycle(row))" color="primary" track-color="grey-3" />
+                  </div>
+                </div>
+              </q-expansion-item>
+              <q-card-actions class="dashboard-card-actions">
+                <q-btn outline no-caps icon-right="open_in_new" label="Ver detalles" class="dashboard-card-view-btn" @click="openDetail(row)" />
+                <div class="dashboard-card-action-group">
+                  <q-btn flat round dense icon="more_vert" aria-label="Más acciones del lote" class="dashboard-card-icon-btn">
+                    <q-menu anchor="bottom right" self="top right">
+                      <q-list dense style="min-width: 230px">
+                        <q-item clickable v-close-popup @click="openLotCycles(row)"><q-item-section avatar><q-icon name="autorenew" /></q-item-section><q-item-section>Ver ciclos productivos</q-item-section></q-item>
+                        <q-item v-if="canAdd" clickable v-close-popup @click="openLotActivity(row, 'Labor')"><q-item-section avatar><q-icon name="agriculture" /></q-item-section><q-item-section>Registrar labor</q-item-section></q-item>
+                        <q-item v-if="canAdd" clickable v-close-popup @click="openLotActivity(row, 'Incidencia')"><q-item-section avatar><q-icon name="report_problem" /></q-item-section><q-item-section>Registrar incidencia</q-item-section></q-item>
+                        <q-separator v-if="canAdd || canEdit" />
+                        <q-item v-if="canEdit" clickable v-close-popup @click="toggleCardStatus('lots', row)"><q-item-section avatar><q-icon name="sync_alt" /></q-item-section><q-item-section>Cambiar a {{ row.status === 'Activo' ? 'Inactivo' : 'Activo' }}</q-item-section></q-item>
+                      </q-list>
+                    </q-menu>
+                  </q-btn>
+                  <q-btn v-if="canEdit" flat round dense icon="edit" color="primary" aria-label="Editar lote" class="dashboard-card-icon-btn" @click="openEdit(row)" />
+                  <q-btn v-if="canEdit" flat round dense icon="delete_outline" color="negative" aria-label="Eliminar lote" class="dashboard-card-icon-btn" @click="confirmDelete(row)" />
+                </div>
+              </q-card-actions>
+            </template>
+            <template v-else-if="config.entity === 'crops'">
+              <img class="record-card-cover" :src="row.image || lotPlaceholder" :alt="`Cultivo ${row.name}`" />
+              <q-card-section class="crop-card-content crop-card-summary">
+                <h2>{{ row.name || missingData }}</h2>
+              </q-card-section>
+              <q-expansion-item dense expand-separator label="Información del cultivo" class="visual-card-expansion">
+              <q-card-section class="crop-card-content">
+                <div class="crop-card-detail"><span>Variedad</span><strong>{{ row.variety || missingData }}</strong></div>
+                <div class="crop-card-detail"><span>Etapas fenológicas</span><strong>{{ row.stages || missingData }}</strong></div>
+                <div class="crop-card-detail"><span>Categoría</span><strong>{{ row.category || missingData }}</strong></div>
+                <div class="crop-card-detail"><span>Insumos asociados</span><strong>{{ row.inputsLabel || 'Sin insumos' }}</strong></div>
+              </q-card-section>
+              </q-expansion-item>
               <q-card-actions class="compact-card-actions">
-                <q-btn v-if="canEdit" flat round dense icon="edit" color="primary" aria-label="Editar lote" @click="openEdit(row)"><q-tooltip>Editar</q-tooltip></q-btn>
-                <q-btn v-if="canEdit" flat round dense icon="delete_outline" color="negative" aria-label="Eliminar lote" @click="confirmDelete(row)"><q-tooltip>Eliminar</q-tooltip></q-btn>
+                <q-btn flat round dense icon="visibility" aria-label="Ver detalle del cultivo" class="detail-card-button" @click="openDetail(row)" />
+                <q-btn v-if="canEdit" flat round dense icon="edit" color="primary" aria-label="Editar cultivo" @click="openEdit(row)"><q-tooltip>Editar</q-tooltip></q-btn>
+                <q-btn v-if="canEdit" flat round dense icon="delete_outline" color="negative" aria-label="Eliminar cultivo" @click="confirmDelete(row)"><q-tooltip>Eliminar</q-tooltip></q-btn>
               </q-card-actions>
             </template>
             <template v-else>
+              <img v-if="config.entity === 'inputs'" class="record-card-cover" :src="row.image || lotPlaceholder" :alt="`Producto ${row.name}`" />
               <q-expansion-item expand-separator class="record-card-expansion" @click.stop>
                 <template #header>
                   <q-item-section v-if="config.entity === 'users'" avatar>
                     <q-avatar class="user-avatar" aria-hidden="true">{{ userInitials(row.name) || '—' }}</q-avatar>
                   </q-item-section>
-                  <q-item-section v-else-if="['crops', 'inputs'].includes(config.entity)" avatar>
-                    <q-avatar class="record-card-emoji-avatar" aria-hidden="true">{{ row.emoji }}</q-avatar>
-                  </q-item-section>
-                  <q-item-section v-if="config.entity === 'activities'" avatar>
-                    <q-avatar :class="row.kind === 'Incidencia' ? 'activity-incidence-avatar' : 'brand-green-tint brand-green-text'" :icon="row.kind === 'Incidencia' ? 'warning_amber' : 'task_alt'" />
-                  </q-item-section>
-                  <q-item-section>
-                    <q-item-label class="record-card-title">{{ config.entity === 'users' ? row.name || missingData : config.entity === 'activities' ? row.type || missingData : config.entity === 'harvests' ? row.cropName : rowName(row) }}</q-item-label>
-                    <q-item-label v-if="config.entity === 'crops' && (row.category || row.type)" caption class="crop-card-tags">
-                      <q-chip v-if="row.category" dense square class="crop-card-tag">{{ row.category }}</q-chip>
-                      <q-chip v-if="row.type" dense square class="crop-card-tag">{{ row.type }}</q-chip>
-                    </q-item-label>
-                    <q-item-label v-else caption>{{ config.entity === 'users' ? row.email || missingData : config.entity === 'activities' ? `${row.kind || missingData} · ${row.cycleName} · ${row.responsible} · ${row.dateLabel}` : config.entity === 'harvests' ? `${row.cycleName} · ${row.dateLabel}` : config.entity === 'nurseries' ? `${row.cropName} · ${row.cycleName}` : config.entity === 'inputs' ? `${row.category || missingData} · ${row.stockLabel}` : config.title }}</q-item-label>
+              <q-item-section>
+                    <q-item-label :class="['record-card-title', { 'product-card-title': config.entity === 'inputs' }]" :title="config.entity === 'inputs' ? (row.name || missingData) : undefined"><q-icon v-if="config.entity === 'activities'" class="decorative-inline-icon" :name="row.kind === 'Incidencia' ? 'warning_amber' : 'task_alt'" /><span v-if="config.entity === 'inputs'" class="record-card-inline-emoji" aria-hidden="true">{{ row.emoji }}</span>{{ config.entity === 'users' ? row.name || missingData : config.entity === 'activities' ? row.type || missingData : config.entity === 'harvests' ? row.cropName : rowName(row) }}</q-item-label>
+                    <q-item-label caption>{{ config.entity === 'users' ? row.email || missingData : config.entity === 'activities' ? `${row.kind || missingData} · ${row.cycleName} · ${row.responsible} · ${row.dateLabel}` : config.entity === 'harvests' ? `${row.cycleName} · ${row.dateLabel}` : config.entity === 'nurseries' ? `${row.cropName} · ${row.cycleName}` : config.entity === 'inputs' ? `${row.category || missingData} · ${row.stockLabel}` : config.title }}</q-item-label>
                   </q-item-section>
                   <q-item-section v-if="config.entity === 'users'" side><div class="user-card-statuses"><StatusBadge :status="row.role" /><StatusBadge :status="row.activeLabel" /></div></q-item-section>
                   <q-item-section v-if="config.entity === 'nurseries'" side><StatusBadge :status="row.status" /></q-item-section>
                   <q-item-section v-else-if="config.entity === 'harvests'" side><StatusBadge :status="row.quality" /></q-item-section>
-                  <q-item-section v-else-if="config.entity === 'inputs'" side><StatusBadge :status="row.availabilityStatus" /></q-item-section>
+                  <q-item-section v-else-if="config.entity === 'inputs' && row.availabilityStatus !== missingData" side><StatusBadge :status="row.availabilityStatus" /></q-item-section>
                   <q-item-section v-else-if="['cycles', 'activities'].includes(config.entity)" side><StatusBadge :status="row.status" /></q-item-section>
                   <q-item-section v-else-if="row.status" side><q-badge :class="statusClass(row.status)">{{ row.status }}</q-badge></q-item-section>
                 </template>
-                <q-card-section class="record-mobile-card-fields" :class="{ 'crop-card-fields': config.entity === 'crops' }">
+                <q-card-section class="record-mobile-card-fields">
                   <div
                     v-for="[key, label] in mobileColumns.filter(([key]) =>
                       key !== 'name' &&
-                      !(config.entity === 'crops' && key === 'category') &&
                       !(config.entity === 'users' && ['name', 'email', 'role', 'activeLabel'].includes(key)) &&
                       !(config.entity === 'activities' && ['kind', 'type', 'status'].includes(key)) &&
                       !(config.entity === 'nurseries' && key === 'status') &&
@@ -1467,7 +1768,7 @@ watch(() => [route.name, route.params.farmId, route.query.cycle], () => {
           </q-card>
         </div>
       </div>
-      <div v-else class="record-card-grid record-mobile-empty" :class="{ 'record-card-grid-always': useVisualCards }">
+      <div v-else-if="!(config.entity === 'cycles' && cyclesViewMode !== 'list')" class="record-card-grid record-mobile-empty" :class="{ 'record-card-grid-always': useVisualCards }">
         <EmptyState
           v-if="config.entity === 'farms' && !hasExplicitFilters"
           class="full-width"
@@ -1548,67 +1849,89 @@ watch(() => [route.name, route.params.farmId, route.query.cycle], () => {
           :create-label="emptyStateInfo.createLabel || 'Crear registro'"
           @create="openCreate"
         />
-        <div v-else class="empty-state">
-          <q-icon name="inventory_2" />
-          <strong>{{ hasFilters ? 'No encontramos resultados' : 'Todavía no hay registros' }}</strong>
-          <span>{{ activeFarm ? `Este predio aún no tiene lotes registrados.` : hasFilters ? 'Prueba con otros filtros.' : 'Cuando agregues información, aparecerá aquí.' }}</span>
-        </div>
+        <EmptyState
+          v-else-if="hasFilters"
+          class="full-width"
+          emoji="🔍"
+          message="No encontramos resultados con los filtros actuales."
+          subtext="Ajusta o limpia los filtros aplicados para ver todos los registros."
+          :can-create="true"
+          create-label="Limpiar filtros"
+          @create="clearAllFilters"
+        />
+        <EmptyState
+          v-else
+          class="full-width"
+          emoji="📋"
+          :message="activeFarm ? `Este predio aún no tiene lotes registrados.` : 'Todavía no hay registros.'"
+          subtext="Crea un primer registro para comenzar."
+          :can-create="canAdd"
+          :create-label="`Nuevo ${config.singular}`"
+          @create="openCreate"
+        />
       </div>
       <div v-if="config.entity === 'users'" class="simulation-note"><q-icon name="info" /> <span v-if="localUserManagement">Las cuentas se guardan en este navegador; la contraseña se almacena localmente para esta demostración.</span><span v-else>Los cambios de usuarios se sincronizan con el servidor. Si no defines una contraseña al crear la cuenta, se asignará <strong>Agro2026!</strong> por defecto.</span></div>
     </q-card>
+
+    <RecordDetailDialog v-model="detailDialog" :entity="config.entity" :record="detailRecord" />
 
     <q-dialog v-model="dialog">
       <q-card class="record-dialog">
         <q-card-section class="dialog-heading"><div><h2>{{ editing ? 'Editar' : 'Nuevo' }} {{ config.singular }}</h2><p>Completa la información del registro.</p></div><q-btn v-close-popup flat round dense icon="close" /></q-card-section>
         <q-separator />
-        <q-form ref="formRef" class="record-dialog-form" greedy novalidate @submit.prevent="submitForm">
-          <q-card-section class="dialog-body">
+        <q-card-section class="dialog-body">
+          <q-form id="record-entity-form" ref="formRef" class="record-form" greedy novalidate @submit.prevent="submitForm">
             <q-stepper v-if="config.entity === 'activities'" v-model="activityStep" flat animated :header-nav="false" class="activity-stepper">
               <q-step v-for="step in activityFieldGroups" :key="step.name" :name="step.name" :title="step.title" :caption="step.caption" :icon="step.name === 1 ? 'landscape' : step.name === 2 ? 'event_note' : 'person'">
                 <div class="activity-step-fields">
                   <div v-for="field in activityFieldsForStep(step.name)" :key="field.key" class="form-field">
-                    <label :for="`field-${field.key}`">{{ field.label }}<span v-if="field.required"> *</span><span v-else class="optional-label">Opcional</span></label>
+                    <label :for="`field-${field.key}`">{{ field.label }}<span v-if="field.required"> *</span></label>
                     <RecordFormField v-model="form[field.key]" :field="field" :options="fieldOptions(field)" :extra-rules="field.key === 'email' ? [userEmailRule] : []" :disabled="field.key === 'lotId' && !form.farmId" />
                   </div>
                 </div>
               </q-step>
             </q-stepper>
             <template v-else>
-              <div class="record-form-sections">
-                <section v-for="section in formSections" :key="section.title" class="record-form-section">
-                  <div class="record-form-section-heading"><h3>{{ section.title }}</h3></div>
-                  <div class="record-form">
-                    <div v-for="field in section.fields" :key="field.key" class="form-field">
-                      <label :for="`field-${field.key}`">{{ field.label }}<span v-if="field.required"> *</span><span v-else class="optional-label">Opcional</span></label>
-                      <RecordFormField v-model="form[field.key]" :field="field" :options="fieldOptions(field)" :extra-rules="field.key === 'email' ? [userEmailRule] : []" :disabled="(field.key === 'lotId' && !form.farmId) || (field.key === 'farmId' && localUserManagement && editing === auth.currentUser?.id)" />
-                      <div v-if="field.key === 'area' && lotAreaGuidance" class="area-guidance" :class="{ 'area-guidance-over': lotAreaGuidance.exceedsAvailable }">
-                        <div class="area-guidance-heading">
-                          <span>{{ formatArea(form.area || 0) }} HA del predio</span>
-                          <strong>{{ formatArea(lotAreaGuidance.percentage) }}%</strong>
-                        </div>
-                        <q-linear-progress rounded size="8px" :value="lotAreaGuidance.progress" color="primary" track-color="white" />
-                        <span>Disponible para nuevos lotes: {{ formatArea(lotAreaGuidance.availableArea) }} HA</span>
-                        <span v-if="lotAreaGuidance.exceedsAvailable" class="area-guidance-warning">El área ingresada supera el área disponible de este predio.</span>
-                      </div>
-                    </div>
+              <div v-for="field in formFields.filter(f => (f.key !== 'otherCategory' || form.category === 'Otro') && isFieldVisible(f, form))" :key="field.key" class="form-field">
+                <label :for="`field-${field.key}`">{{ field.label }}<span v-if="field.required"> *</span></label>
+                <RecordFormField v-model="form[field.key]" :field="field" :options="fieldOptions(field)" :extra-rules="field.key === 'email' ? [userEmailRule] : []" :disabled="(field.key === 'lotId' && !form.farmId) || (field.key === 'farmId' && localUserManagement && editing === auth.currentUser?.id)" />
+                <div v-if="field.key === 'area' && lotAreaGuidance" class="area-guidance" :class="{ 'area-guidance-over': lotAreaGuidance.exceedsAvailable }">
+                  <div class="area-guidance-heading">
+                    <span>{{ formatArea(form.area || 0) }} HA del predio</span>
+                    <strong>{{ formatArea(lotAreaGuidance.percentage) }}%</strong>
                   </div>
-                </section>
+                  <q-linear-progress rounded size="8px" :value="lotAreaGuidance.progress" color="primary" track-color="white" />
+                  <span>Disponible para nuevos lotes: {{ formatArea(lotAreaGuidance.availableArea) }} HA</span>
+                  <span v-if="lotAreaGuidance.exceedsAvailable" class="area-guidance-warning">El área ingresada supera el área disponible de este predio.</span>
+                </div>
               </div>
+              <q-banner v-if="activeCarenciaLock" rounded class="carencia-block-banner" role="alert">
+                <template #avatar><q-icon name="gpp_maybe" color="warning" /></template>
+                <strong>Bloqueo sanitario ICA (RF-26) · Periodo de carencia vigente</strong>
+                <div>{{ activeCarenciaLock.message }}</div>
+              </q-banner>
             </template>
-          </q-card-section>
-          <div class="dialog-actions">
-            <q-btn v-if="config.entity === 'activities' && activityStep > 1" flat no-caps label="Anterior" @click="activityStep -= 1" />
+          </q-form>
+        </q-card-section>
+        <q-separator />
+        <q-card-actions class="dialog-footer">
+          <template v-if="config.entity === 'activities'">
             <q-btn v-close-popup flat no-caps label="Cancelar" />
             <q-space />
-            <q-btn v-if="config.entity === 'activities' && activityStep < activityFieldGroups.length" unelevated color="primary" no-caps label="Continuar" icon-right="arrow_forward" @click="advanceActivityStep" />
-            <q-btn v-else type="submit" color="primary" unelevated no-caps label="Guardar registro" />
-          </div>
-        </q-form>
+            <q-btn v-if="activityStep > 1" flat no-caps label="Anterior" @click="activityStep -= 1" />
+            <q-btn v-if="activityStep < activityFieldGroups.length" unelevated color="primary" no-caps label="Continuar" icon-right="arrow_forward" @click="advanceActivityStep" />
+            <q-btn v-else type="submit" form="record-entity-form" color="primary" unelevated no-caps label="Guardar registro" />
+          </template>
+          <template v-else>
+            <q-btn v-close-popup flat no-caps label="Cancelar" />
+            <q-btn type="submit" form="record-entity-form" color="primary" unelevated no-caps label="Guardar registro" :disable="Boolean(activeCarenciaLock)" />
+          </template>
+        </q-card-actions>
       </q-card>
     </q-dialog>
 
     <q-dialog v-model="deleteDialog" persistent>
-      <q-card class="record-dialog delete-dialog">
+      <q-card class="record-dialog delete-dialog" :class="{ 'notification-delete-dialog': config.entity === 'notifications' }">
         <q-card-section class="dialog-heading">
           <div><div class="section-eyebrow">ACCIÓN IRREVERSIBLE</div><h2>{{ ['farms', 'lots'].includes(config.entity) ? deleteStep === 1 ? `¿Seguro que deseas eliminar este ${config.singular}?` : 'Confirma la eliminación' : 'Confirma la eliminación' }}</h2><p v-if="['farms', 'lots'].includes(config.entity)">{{ deleteStep === 1 ? 'Revisa el resumen antes de continuar.' : 'Escribe el nombre exacto para confirmar.' }}</p><p v-else>Para evitar errores, confirma escribiendo el nombre exacto:</p></div>
           <q-btn flat round icon="close" aria-label="Cerrar" @click="closeDeleteDialog" />

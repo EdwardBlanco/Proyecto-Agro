@@ -1,9 +1,10 @@
 <script setup>
 /**
  * Campo dinámico de formulario reutilizado por RecordsPage.vue según la definición de config.js.
- * Renderiza selectores relacionales/enumerados o inputs con saneamiento y botones +/- numéricos.
+ * Renderiza selectores relacionales/enumerados o inputs con saneamiento, rechazo de dobles espacios y botones +/- numéricos.
  */
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { hasConsecutiveSpaces } from '@/features/records/validation'
 
 const props = defineProps({
   field: { type: Object, required: true },
@@ -14,47 +15,56 @@ const props = defineProps({
 
 const model = defineModel()
 const passwordVisible = ref(false)
+const imageInput = ref(null)
+const imageError = ref('')
+const filteredOptions = ref([...props.options])
+const selectedOptionLabel = computed(() => {
+  const selected = Array.isArray(model.value) ? model.value : [model.value]
+  return selected
+    .filter((value) => value !== null && value !== undefined && value !== '')
+    .map((value) => props.options.find((option) => String(option?.value) === String(value))?.label)
+    .filter(Boolean)
+    .join(', ')
+})
+const MAX_IMAGE_BYTES = 1024 * 1024
 const emojiOptions = ['🍎', '🍊', '🍋', '🍇', '🍓', '🍅', '🥕', '🥬', '🥦', '🌽', '🌾', '🌱', '🌿', '🍃', '🪴', '🧪', '💧', '🪣', '🛠️', '🚜']
 
-// Paso de incremento para controles numéricos (0.1 por defecto en áreas en hectáreas)
 const numberStep = computed(() => {
   const configuredStep = Number(props.field.step)
   if (Number.isFinite(configuredStep) && configuredStep > 0) return configuredStep
   if (props.field.integer) return 1
   return props.field.key === 'area' ? 0.1 : 1
 })
+
 const placeholder = computed(() => props.field.placeholder ??
   (props.field.type === 'email' ? 'nombre@dominio.com' :
     ['ref', 'users', 'farms', 'select', 'select-value'].includes(props.field.type)
       ? `Selecciona ${props.field.label.toLocaleLowerCase()}`
       : props.field.type === 'textarea'
         ? `Describe ${props.field.label.toLocaleLowerCase()}`
-        : props.field.type === 'date' || props.field.type === 'datetime-local' || props.field.type === 'time'
-          ? 'Selecciona fecha u hora'
+        : props.field.type === 'date' || props.field.type === 'datetime-local'
+          ? 'Selecciona fecha'
           : `Ingresa ${props.field.label.toLocaleLowerCase()}`))
+
 const inputType = computed(() => props.field.type === 'password'
   ? passwordVisible.value ? 'text' : 'password'
   : props.field.type === 'textarea' ? 'textarea'
     : props.field.type === 'date' ? 'date'
-      : props.field.type === 'datetime-local' ? 'datetime-local'
-        : props.field.type === 'time' ? 'time'
-          : props.field.type === 'url' ? 'url' : 'text')
+      : props.field.type === 'datetime-local' ? 'datetime-local' : 'text')
 
-// Reglas de validación en tiempo real para Quasar según los metadatos del campo
 const inputRules = computed(() => [
   ...props.extraRules,
-  ...(props.field.required ? [value => (value !== '' && value !== null && value !== undefined) || 'Este campo es obligatorio'] : []),
+  ...(props.field.required ? [value => {
+    if (value === '' || value === null || value === undefined) return 'Este campo es obligatorio'
+    if (typeof value === 'string' && props.field.type !== 'password' && !value.trim()) return 'Este campo es obligatorio'
+    return true
+  }] : []),
+  ...(props.field.type !== 'password' && props.field.type !== 'number' && props.field.type !== 'date' && props.field.type !== 'datetime-local'
+    ? [value => !value || !hasConsecutiveSpaces(value) || 'No se permiten dobles espacios consecutivos']
+    : []),
   ...(props.field.maxLength ? [value => !value || String(value).length <= props.field.maxLength || `Usa máximo ${props.field.maxLength} caracteres`] : []),
   ...(props.field.textOnly ? [value => !value || /^[\p{L}\p{M}\s.'-]+$/u.test(value) || 'Ingresa solo texto, sin números ni símbolos'] : []),
-  ...(props.field.type === 'email' ? [value => !value || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value) || 'Ingresa un correo electrónico válido'] : []),
-  ...(props.field.type === 'url' ? [value => {
-    if (!value) return true
-    try {
-      return ['http:', 'https:'].includes(new URL(value).protocol) || 'Ingresa una URL HTTP o HTTPS válida'
-    } catch {
-      return 'Ingresa una URL HTTP o HTTPS válida'
-    }
-  }] : []),
+  ...(props.field.type === 'email' ? [value => !value || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value).trim()) || 'Ingresa un correo electrónico válido'] : []),
   ...(props.field.type === 'password' ? [value => !value || String(value).length >= 6 || 'La contraseña debe tener al menos 6 caracteres'] : []),
   ...(props.field.type === 'number' ? [
     value => value === '' || value === null || Number.isFinite(Number(String(value).replace(',', '.'))) || 'Ingresa un número válido',
@@ -65,9 +75,37 @@ const inputRules = computed(() => [
   ] : [])
 ])
 
-/**
- * Normaliza y sanea la entrada del usuario antes de actualizar v-model (texto puro o decimal único).
- */
+function normalizeSearchText(value) {
+  return String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es-CO')
+}
+
+function optionText(option) {
+  return typeof option === 'object' && option !== null
+    ? option.label ?? option.value ?? ''
+    : option
+}
+
+function filterOptions(value, update) {
+  const query = normalizeSearchText(value).trim()
+  update(() => {
+    filteredOptions.value = query
+      ? props.options.filter((option) => normalizeSearchText(optionText(option)).includes(query))
+      : [...props.options]
+  })
+}
+
+async function handleSelectUpdate(value) {
+  model.value = value
+  // Restore the full option list after choosing so that a transient filter
+  // cannot make the selected label disappear when the menu closes.
+  await nextTick()
+  filteredOptions.value = [...props.options]
+}
+
+watch(() => props.options, (options) => {
+  filteredOptions.value = [...options]
+}, { deep: true })
+
 function updateValue(value) {
   let nextValue = value
   if (props.field.textOnly) nextValue = String(value ?? '').replace(/[^\p{L}\p{M}\s.'-]/gu, '')
@@ -86,9 +124,13 @@ function updateValue(value) {
   model.value = nextValue
 }
 
-/**
- * Incrementa o decrementa el valor numérico respetando los límites min/max del campo.
- */
+function handleBlur() {
+  if (typeof model.value === 'string' && !['password', 'date', 'datetime-local', 'number'].includes(props.field.type)) {
+    const trimmed = model.value.trim()
+    if (trimmed !== model.value) model.value = trimmed
+  }
+}
+
 function adjustNumber(direction) {
   const currentValue = Number(String(model.value ?? '').replace(',', '.'))
   const startingValue = Number.isFinite(currentValue) ? currentValue : Number(props.field.min ?? 0)
@@ -98,115 +140,49 @@ function adjustNumber(direction) {
     : Number.POSITIVE_INFINITY
   const maximum = Math.min(props.field.max ?? Number.POSITIVE_INFINITY, lengthLimit)
   const nextValue = Math.min(maximum, Math.max(minimum, startingValue + direction * numberStep.value))
-  const precision = Math.min(String(numberStep.value).split('.')[1]?.length ?? 0, 8)
-  model.value = Number(nextValue.toFixed(precision))
+  model.value = Number(nextValue.toFixed(3))
 }
 
-function updateArrayItem(index, key, value) {
-  const next = Array.isArray(model.value) ? [...model.value] : []
-  next[index] = { ...(next[index] ?? {}), [key]: value }
-  model.value = next
-}
-
-function addApplication() {
-  const next = Array.isArray(model.value) ? [...model.value] : []
-  next.push({
-    inputId: '',
-    batchNumber: '',
-    expirationDate: '',
-    quantity: '',
-    quantityUnit: '',
-    dose: '',
-    doseUnit: '',
-    method: '',
-    equipment: '',
-    preharvestIntervalDays: '',
-    reentryIntervalDays: '',
-    technicalRecommendation: ''
-  })
-  model.value = next
-}
-
-function addTraining() {
-  const next = Array.isArray(model.value) ? [...model.value] : []
-  next.push({ title: '', date: '', provider: '' })
-  model.value = next
-}
-
-function removeArrayItem(index) {
-  const next = Array.isArray(model.value) ? [...model.value] : []
-  next.splice(index, 1)
-  model.value = next
+function readImage(event) {
+  imageError.value = ''
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file) return
+  if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(file.type)) {
+    imageError.value = 'Elige una imagen JPG, PNG, WebP o GIF.'
+    return
+  }
+  if (file.size > MAX_IMAGE_BYTES) {
+    imageError.value = 'La imagen debe pesar máximo 1 MB para guardarse localmente.'
+    return
+  }
+  const reader = new FileReader()
+  reader.onerror = () => { imageError.value = 'No se pudo leer la imagen. Intenta con otro archivo.' }
+  reader.onload = () => {
+    const dataUrl = String(reader.result ?? '')
+    if (!/^data:image\/(jpeg|png|webp|gif);base64,/.test(dataUrl) || dataUrl.length > 1_500_000) {
+      imageError.value = 'La imagen no es válida o supera el límite de almacenamiento local.'
+      return
+    }
+    model.value = dataUrl
+  }
+  reader.readAsDataURL(file)
 }
 </script>
 
 <template>
-  <div v-if="field.type === 'application-products'" class="repeatable-field">
-    <article v-for="(application, index) in model || []" :key="index" class="repeatable-card">
-      <div class="repeatable-card-heading">
-        <strong>Producto aplicado {{ index + 1 }}</strong>
-        <q-btn flat round dense icon="delete_outline" color="negative" :disable="disabled" :aria-label="`Quitar producto aplicado ${index + 1}`" @click="removeArrayItem(index)" />
-      </div>
-      <div class="repeatable-grid">
-        <label class="repeatable-control repeatable-control-wide">Producto
-          <q-select :model-value="application.inputId" outlined dense emit-value map-options :options="options" placeholder="Selecciona el producto" :disable="disabled" @update:model-value="updateArrayItem(index, 'inputId', $event)" />
-        </label>
-        <label class="repeatable-control">Lote del producto
-          <q-input :model-value="application.batchNumber" outlined dense maxlength="80" placeholder="Si está disponible" :disable="disabled" @update:model-value="updateArrayItem(index, 'batchNumber', $event)" />
-        </label>
-        <label class="repeatable-control">Vencimiento
-          <q-input :model-value="application.expirationDate" type="date" outlined dense :disable="disabled" @update:model-value="updateArrayItem(index, 'expirationDate', $event)" />
-        </label>
-        <label class="repeatable-control">Cantidad aplicada
-          <q-input :model-value="application.quantity" type="number" min="0.01" step="0.01" outlined dense inputmode="decimal" :disable="disabled" @update:model-value="updateArrayItem(index, 'quantity', $event)" />
-        </label>
-        <label class="repeatable-control">Unidad de cantidad
-          <q-select :model-value="application.quantityUnit" outlined dense emit-value map-options :options="['kg', 'g', 'L', 'mL', 'unidades']" placeholder="Selecciona" :disable="disabled" @update:model-value="updateArrayItem(index, 'quantityUnit', $event)" />
-        </label>
-        <label class="repeatable-control">Dosis
-          <q-input :model-value="application.dose" type="number" min="0.01" step="0.01" outlined dense inputmode="decimal" :disable="disabled" @update:model-value="updateArrayItem(index, 'dose', $event)" />
-        </label>
-        <label class="repeatable-control">Unidad de dosis
-          <q-select :model-value="application.doseUnit" outlined dense emit-value map-options :options="['kg/ha', 'g/ha', 'L/ha', 'mL/ha', 'g/L', 'mL/L', 'otra']" placeholder="Selecciona" :disable="disabled" @update:model-value="updateArrayItem(index, 'doseUnit', $event)" />
-        </label>
-        <label class="repeatable-control repeatable-control-wide">Método de aplicación
-          <q-select :model-value="application.method" outlined dense emit-value map-options :options="['Foliar', 'Al suelo', 'Fertirriego', 'Drench', 'Otro']" placeholder="Selecciona el método" :disable="disabled" @update:model-value="updateArrayItem(index, 'method', $event)" />
-        </label>
-        <label class="repeatable-control repeatable-control-wide">Equipo utilizado
-          <q-input :model-value="application.equipment" outlined dense maxlength="120" placeholder="Equipo empleado, si aplica" :disable="disabled" @update:model-value="updateArrayItem(index, 'equipment', $event)" />
-        </label>
-        <label class="repeatable-control">Período de carencia (días, si aplica)
-          <q-input :model-value="application.preharvestIntervalDays" type="number" min="0" step="1" outlined dense inputmode="numeric" :disable="disabled" @update:model-value="updateArrayItem(index, 'preharvestIntervalDays', $event)" />
-        </label>
-        <label class="repeatable-control">Período de reentrada (días, si aplica)
-          <q-input :model-value="application.reentryIntervalDays" type="number" min="0" step="1" outlined dense inputmode="numeric" :disable="disabled" @update:model-value="updateArrayItem(index, 'reentryIntervalDays', $event)" />
-        </label>
-        <label class="repeatable-control repeatable-control-wide">Referencia de recomendación técnica (si aplica)
-          <q-input :model-value="application.technicalRecommendation" type="textarea" outlined dense maxlength="300" :disable="disabled" @update:model-value="updateArrayItem(index, 'technicalRecommendation', $event)" />
-        </label>
-      </div>
-    </article>
-    <q-btn outline no-caps icon="add" label="Agregar producto aplicado" :disable="disabled" @click="addApplication" />
-  </div>
-  <div v-else-if="field.type === 'training-records'" class="repeatable-field">
-    <article v-for="(training, index) in model || []" :key="index" class="repeatable-card">
-      <div class="repeatable-card-heading">
-        <strong>Capacitación {{ index + 1 }}</strong>
-        <q-btn flat round dense icon="delete_outline" color="negative" :disable="disabled" :aria-label="`Quitar capacitación ${index + 1}`" @click="removeArrayItem(index)" />
-      </div>
-      <div class="repeatable-grid">
-        <label class="repeatable-control">Tema de capacitación
-          <q-input :model-value="training.title" outlined dense maxlength="120" :disable="disabled" @update:model-value="updateArrayItem(index, 'title', $event)" />
-        </label>
-        <label class="repeatable-control">Fecha
-          <q-input :model-value="training.date" type="date" outlined dense :disable="disabled" @update:model-value="updateArrayItem(index, 'date', $event)" />
-        </label>
-        <label class="repeatable-control repeatable-control-wide">Capacitador o institución (si se conoce)
-          <q-input :model-value="training.provider" outlined dense maxlength="120" :disable="disabled" @update:model-value="updateArrayItem(index, 'provider', $event)" />
-        </label>
-      </div>
-    </article>
-    <q-btn outline no-caps icon="add" label="Agregar capacitación" :disable="disabled" @click="addTraining" />
+  <div v-if="field.type === 'image'" class="local-image-field">
+    <div class="local-image-preview" :class="{ 'local-image-preview-empty': !model }">
+      <img v-if="model" :src="model" alt="Vista previa de la imagen" />
+      <q-icon v-else name="image" aria-hidden="true" />
+    </div>
+    <input ref="imageInput" type="file" accept="image/*" class="local-image-input" @change="readImage" />
+    <div class="local-image-actions">
+      <q-btn type="button" outline dense no-caps icon="upload" :label="model ? 'Cambiar imagen' : 'Cargar imagen'" @click="imageInput?.click()" />
+      <q-btn v-if="model" type="button" flat dense no-caps icon="delete_outline" label="Quitar imagen" @click="model = ''; imageError = ''" />
+      <small>JPG, PNG, WebP o GIF · máximo 1 MB</small>
+    </div>
+    <div v-if="imageError" class="local-image-error" role="alert">{{ imageError }}</div>
   </div>
   <div v-else-if="field.type === 'emoji'" class="emoji-picker-control">
     <span class="emoji-picker-preview">{{ model || field.default }}</span>
@@ -221,19 +197,31 @@ function removeArrayItem(index) {
     </q-btn>
   </div>
   <q-select v-else-if="['ref', 'users', 'farms', 'select', 'select-value'].includes(field.type)"
-    :id="`field-${field.key}`" v-model="model" outlined dense emit-value map-options
-    :multiple="field.multiple" :options="options" :use-chips="field.multiple"
+    :id="`field-${field.key}`" :model-value="model" outlined dense emit-value map-options
+    option-label="label" option-value="value" :display-value="selectedOptionLabel"
+    :multiple="field.multiple" :options="filteredOptions" :use-chips="field.multiple"
+    use-input
+    :input-debounce="0" behavior="menu" clearable
+    @update:model-value="handleSelectUpdate"
+    @filter="filterOptions"
+    lazy-rules="ondemand"
     :placeholder="placeholder"
-    :rules="field.required ? [value => (Array.isArray(value) ? value.length : Boolean(value)) || 'Este campo es obligatorio'] : []"
-    :disable="disabled" />
+    class="record-select-control"
+    :class="{ 'record-select-chips': field.multiple }"
+    :rules="field.required ? [value => (Array.isArray(value) ? value.length > 0 : (value !== '' && value !== null && value !== undefined)) || 'Este campo es obligatorio'] : []"
+    :disable="disabled">
+    <template #no-option><q-item><q-item-section class="text-grey">Sin coincidencias</q-item-section></q-item></template>
+  </q-select>
   <q-input v-else :id="`field-${field.key}`" :model-value="model" outlined dense
     :type="inputType"
     :inputmode="field.type === 'number' ? (field.integer ? 'numeric' : 'decimal') : field.type === 'email' ? 'email' : undefined"
     :placeholder="placeholder"
     :maxlength="field.maxLength"
+    lazy-rules="ondemand"
     :rules="inputRules"
     @update:model-value="updateValue"
-    :input-style="field.type === 'textarea' ? 'min-height: 76px' : undefined">
+    @blur="handleBlur"
+    :input-style="field.type === 'textarea' ? 'min-height: 64px' : undefined">
     <template v-if="field.type === 'number'" #prepend>
       <q-btn flat round dense icon="remove" class="numeric-adjust-button" :disable="disabled" :aria-label="`Disminuir ${field.label}`" @click="adjustNumber(-1)" />
     </template>

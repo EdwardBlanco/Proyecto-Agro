@@ -16,12 +16,12 @@ describe('record form validation', () => {
       { key: 'evidence', label: 'Evidencia', type: 'textarea', urlList: true }
     ], {
       date: '2025-02-29',
-      evidence: 'javascript:alert(1)'
+      evidence: 'javascript:run(1)'
     })).toThrow('Fecha debe ser una fecha válida.')
 
     expect(() => validateConfiguredFields([
       { key: 'evidence', label: 'Evidencia', type: 'textarea', urlList: true }
-    ], { evidence: 'javascript:alert(1)' })).toThrow('Evidencia debe contener únicamente URL HTTP o HTTPS, una por línea.')
+    ], { evidence: 'javascript:run(1)' })).toThrow('Evidencia debe contener únicamente URL HTTP o HTTPS, una por línea.')
   })
 
   it('requires complete application details when a product application is selected', () => {

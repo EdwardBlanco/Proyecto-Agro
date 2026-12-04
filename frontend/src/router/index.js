@@ -81,12 +81,12 @@ router.beforeEach(async (to) => {
   if (to.name === 'lots') {
     const farmId = typeof to.params.farmId === 'string' ? to.params.farmId : ''
     const farm = farmId ? getRecord('farms', farmId) : null
-    const isAssigned = auth.currentUser?.role === 'ADMIN_PRODUCTOR' || auth.currentUser?.farms?.includes(farmId)
+    const isAssigned = ['SuperAdmin', 'ADMIN_PRODUCTOR'].includes(auth.currentUser?.role) || auth.currentUser?.farms?.includes(farmId)
     if (!farm || !isAssigned) return { name: 'farms' }
   }
 
-  // Sincronizar cola offline si hay conexión
-  if (navigator.onLine && offlineSync.offlineQueue.length > 0) {
+  // Sincronizar cola offline si hay conexión efectiva
+  if (offlineSync.effectiveOnline && offlineSync.offlineQueue.length > 0) {
     await offlineSync.syncQueue()
   }
 
