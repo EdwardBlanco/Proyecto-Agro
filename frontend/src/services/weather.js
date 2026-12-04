@@ -68,7 +68,7 @@ export async function getCurrentWeather(location = {}) {
   if (cached) weatherCache.delete(cacheKey)
 
   const shouldUseLegacyWeatherApi =
-    import.meta.env?.MODE === 'test' || import.meta.env?.VITE_USE_LEGACY_API === 'true'
+    import.meta.env?.MODE === 'test' || import.meta.env?.VITE_USE_WEATHER_API === 'true'
 
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT)
