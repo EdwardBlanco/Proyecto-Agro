@@ -40,3 +40,12 @@ Cuenta con una interfaz simplificada (**Mi Jornada**) enfocada únicamente en su
 4. Elija el formato que necesita entregar:
    * **Para entregar archivo digital (Excel):** Haga clic en el botón **Exportar CSV ICA**. Se descargará automáticamente el archivo `Libro_Oficial_ICA_SENAagro_AAAA-MM-DD.csv` listo para abrir sin errores de tildes.
    * **Para firmar en papel o guardar en PDF:** Haga clic en **Acta Oficial PDF**, seleccione *"Guardar como PDF"* o su impresora, y firme en los espacios inferiores destinados al Productor y al Técnico Agrónomo.
+
+---
+
+## 4. Reglas Operativas Actualizadas por Rol y Relevos de Personal (v2.2)
+
+- **Aislamiento por Finca:** Cada productor (`ADMIN_PRODUCTOR`) administra exclusivamente sus propios predios y el personal asignado a ellos. Ningún usuario puede ver predios de otros productores a menos que sea asignado explícitamente.
+- **Gestión de Predios vs. Gestión Técnica:** Únicamente el **Administrador Productor** crea, modifica o inactiva predios y asigna responsables. El **Técnico Agrónomo** opera sobre lotes, cultivos, ciclos, insumos, cosechas y labores dentro de los predios asignados.
+- **Relevos entre Fincas:** Un técnico u operario puede estar asignado simultáneamente a más de un predio (por ejemplo, cubriendo un relevo temporal) mediante su registro activo en `usuarios_predios`, manteniendo su historial al finalizar el relevo.
+- **Cierre de Jornada del Operario:** Además de consultar sus tareas y validar su EPP, el **Operario de Campo** puede marcar como concluidas las labores que tiene asignadas y registrar sus novedades de ejecución.

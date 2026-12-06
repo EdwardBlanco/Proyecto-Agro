@@ -117,3 +117,21 @@ En cumplimiento de los atributos de calidad de portabilidad e interoperabilidad 
 5. **Continuidad Operativa en Conectividad Intermitente (`RNF-05`):**
    * *Riesgo:* Latencia alta o cortes de red en zonas rurales o granjas experimentales.
    * *Mitigación:* La cola de sincronización local (`offlineSync.js`) y el almacenamiento estructurado en navegador garantizan el registro de labores, lectura de sensores y consulta fenológica sin interrupciones, respaldados por 46 pruebas automatizadas de integración en Vitest.
+
+---
+
+## Actualización Línea Base v2.2 — Integración Directa con Supabase y Aislamiento por Predio
+
+A partir de la revisión v2.2, **SENAagro** opera con conexión directa desde el cliente web (`@supabase/supabase-js` en `frontend/src/services/supabase.js`) hacia PostgreSQL/Supabase, eliminando el servidor intermedio Express (`backend/`) para reducir latencia y evitar duplicación de lógica.
+
+### 1. Orden de Ejecución de Scripts SQL en Supabase
+Para desplegar o replicar la base de datos desde cero en un entorno limpio, ejecute los scripts de `docs/linea-base/` en este orden estricto:
+1. `01_schema_tablas_v2_1.sql` (estructura base de tablas, tipos y llaves foráneas).
+2. `02_rls_y_seed_santander.sql` (políticas RLS iniciales y datos semilla de Santander).
+3. `03_triggers_negocio_ica.sql` (validaciones de periodo de carencia ICA y trazabilidad SHA-256).
+4. `04_ajustes_rbac_predios_santander.sql` (aislamiento multi-administrador por `propietario_id`, asignación y relevos en `usuarios_predios`, conclusión de labores por operario, catálogo `departamentos` -> `municipios` con Santander/San Gil por defecto, vista `vista_ciclos_predio` y trigger `trg_auth_user_vincula_perfil` para sincronizar `auth.users` con `perfiles_usuarios`).
+
+### 2. Reglas de Seguridad y Control de Acceso (RLS + Frontend)
+- **Aislamiento Multi-Administrador:** Cada predio pertenece a un `admin_productor` (`propietario_id`) y los usuarios únicamente visualizan los predios donde tienen asignación activa (`usuarios_predios.activo = true`).
+- **Separación de Responsabilidades:** El `TECNICO_AGRONOMO` gestiona lotes, cultivos, ciclos, insumos y labores técnicas, pero no crea, edita ni desactiva predios.
+- **Cierre de Labores en Campo:** El `OPERARIO_CAMPO` puede actualizar exclusivamente el estado de conclusión y observaciones de las labores que tiene asignadas.

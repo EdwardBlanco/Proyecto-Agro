@@ -1,152 +1,245 @@
 /**
- * Servicio de predios conectado a la API (/predios).
- * Sincroniza los predios remotos con el almacenamiento local (storage.js), migra referencias
- * de IDs cuando cambian de formato demo a ObjectId y mantiene actualizado auth.currentUser.
+ * Servicio de predios, catálogo territorial y vista de ciclos conectado a Supabase.
  */
 import { getActivePinia } from 'pinia'
-import { apiGet, apiPatch, apiPost } from '@/services/api'
-import {
-  applyFarmIdMigrationToData,
-  mapBackendFarmToFrontend,
-  mapFrontendFarmToBackend
-} from '@/services/mappers'
+import { supabase } from '@/services/supabase'
+import { applyFarmIdMigrationToData } from '@/services/mappers'
 import { batchUpdateStorage, getRecords } from '@/services/storage'
 import { useAuthStore } from '@/stores/auth'
 
-function mergeLocalFarmFields(farm, formFarm) {
-  const localFields = ['landUse', 'waterSources', 'environmentNotes', 'documentReferences']
+function upsertFarmInStorage(mappedFarm) {
+  if (!mappedFarm?.id) return
+  batchUpdateStorage((storageData) => {
+    const current = Array.isArray(storageData.farms) ? storageData.farms : []
+    const idx = current.findIndex((f) => String(f.id) === String(mappedFarm.id))
+    if (idx >= 0) {
+      current[idx] = { ...current[idx], ...mappedFarm }
+    } else {
+      current.push(mappedFarm)
+    }
+    storageData.farms = current
+  })
+}
+
+function mapSupabaseFarmToFrontend(row, extra = {}) {
+  if (!row) return null
+  const isActive = row.activo !== false
   return {
-    ...farm,
-    ...(formFarm?.owner ? { owner: formFarm.owner } : {}),
-    ...(formFarm?.municipality ? { municipality: formFarm.municipality } : {}),
-    ...(formFarm?.department ? { department: formFarm.department } : {}),
-    ...(formFarm?.status ? { status: formFarm.status } : {}),
-    ...(formFarm?.latitude !== undefined && formFarm.latitude !== '' ? { latitude: formFarm.latitude } : {}),
-    ...(formFarm?.longitude !== undefined && formFarm.longitude !== '' ? { longitude: formFarm.longitude } : {}),
-    ...(formFarm?.image !== undefined ? { image: formFarm.image } : {}),
-    ...Object.fromEntries(localFields
-      .filter((key) => formFarm?.[key] !== undefined)
-      .map((key) => [key, formFarm[key]]))
+    id: row.id,
+    code: row.codigo_ica || '',
+    name: row.nombre || '',
+    municipality: row.municipio || extra.municipality || 'San Gil',
+    department: row.departamento || extra.department || 'Santander',
+    totalAreaHa: Number(row.area_total_ha ?? 0),
+    latitude: row.latitud ?? extra.latitude ?? null,
+    longitude: row.longitud ?? extra.longitude ?? null,
+    owner: row.propietario_id || extra.owner || null,
+    active: isActive,
+    status: isActive ? 'Activo' : 'Inactivo',
+    createdAt: row.creado_en || null,
+    ...(extra.image !== undefined ? { image: extra.image } : {}),
+    ...(extra.landUse !== undefined ? { landUse: extra.landUse } : {}),
+    ...(extra.waterSources !== undefined ? { waterSources: extra.waterSources } : {}),
+    ...(extra.environmentNotes !== undefined ? { environmentNotes: extra.environmentNotes } : {}),
+    ...(extra.documentReferences !== undefined ? { documentReferences: extra.documentReferences } : {})
   }
 }
 
+function mapFrontendFarmToSupabase(formFarm, isCreate = false) {
+  const payload = {}
+  if (formFarm.code !== undefined || isCreate) {
+    payload.codigo_ica = String(formFarm.code || '').trim()
+  }
+  if (formFarm.name !== undefined || isCreate) {
+    payload.nombre = String(formFarm.name || '').trim()
+  }
+  if (formFarm.municipality !== undefined || isCreate) {
+    payload.municipio = String(formFarm.municipality || 'San Gil').trim()
+  }
+  if (formFarm.department !== undefined || isCreate) {
+    payload.departamento = String(formFarm.department || 'Santander').trim()
+  }
+  if (formFarm.totalAreaHa !== undefined || isCreate) {
+    payload.area_total_ha = Number(formFarm.totalAreaHa ?? 0)
+  }
+  if (formFarm.latitude !== undefined) {
+    payload.latitud = formFarm.latitude === '' || formFarm.latitude === null ? null : Number(formFarm.latitude)
+  }
+  if (formFarm.longitude !== undefined) {
+    payload.longitud = formFarm.longitude === '' || formFarm.longitude === null ? null : Number(formFarm.longitude)
+  }
+  if (formFarm.active !== undefined || formFarm.status !== undefined) {
+    payload.activo = formFarm.status !== undefined
+      ? formFarm.status === 'Activo'
+      : Boolean(formFarm.active)
+  }
+  return payload
+}
+
 /**
- * Consulta el listado de predios en GET /predios, deduplica por ID/nombre,
- * guarda en caché local y migra las referencias farmId en otras entidades si es necesario.
+ * Consulta los predios visibles según RLS (usuarios_predios) y migra referencias locales si aplica.
  */
-export async function fetchFarms(params = { limit: 100 }) {
-  const data = await apiGet('/predios', { params })
-  const rawFarms = Array.isArray(data) ? data : (data?.predios ?? [])
+export async function fetchFarms() {
+  const { data: rows, error } = await supabase
+    .from('predios')
+    .select('id, codigo_ica, nombre, municipio, departamento, area_total_ha, latitud, longitud, propietario_id, activo, creado_en')
+    .order('nombre', { ascending: true })
+
+  if (error) throw new Error(error.message)
+
   const previousFarms = getRecords('farms')
   const idMigrationMap = new Map()
-
   const mapped = []
-  const seenIds = new Set()
-  const seenNames = new Set()
 
-  for (const rawFarm of rawFarms) {
-    const mappedFarm = mapBackendFarmToFrontend(rawFarm, { syncStorage: false })
-    if (!mappedFarm || !mappedFarm.id) continue
-
-    const nameKey = String(mappedFarm.name || '').trim().toLowerCase()
-    if (seenIds.has(mappedFarm.id) || (nameKey && seenNames.has(nameKey))) {
-      continue
-    }
-
-    // Detecta si un predio local previo coincide por nombre para migrar su ID al del backend
-    const oldMatch = previousFarms.find(
-      (f) =>
-        String(f.id) === String(mappedFarm.id) ||
-        (nameKey && String(f.name || '').trim().toLowerCase() === nameKey)
+  for (const row of rows || []) {
+    const previousMatch = previousFarms.find(
+      (f) => String(f.id) === String(row.id) ||
+        (row.nombre && String(f.name || '').trim().toLowerCase() === String(row.nombre).trim().toLowerCase())
     )
-    if (oldMatch && oldMatch.id && oldMatch.id !== mappedFarm.id) {
-      idMigrationMap.set(oldMatch.id, mappedFarm.id)
-    }
 
-    seenIds.add(mappedFarm.id)
-    if (nameKey) seenNames.add(nameKey)
+    const mappedFarm = mapSupabaseFarmToFrontend(row, previousMatch || {})
+    if (previousMatch && previousMatch.id && previousMatch.id !== mappedFarm.id) {
+      idMigrationMap.set(previousMatch.id, mappedFarm.id)
+    }
     mapped.push(mappedFarm)
   }
 
-  if (mapped.length > 0) {
-    batchUpdateStorage((data) => {
-      data.farms = mapped
-      if (idMigrationMap.size > 0) {
-        applyFarmIdMigrationToData(data, idMigrationMap)
-      }
-    })
-
+  batchUpdateStorage((storageData) => {
+    storageData.farms = mapped
     if (idMigrationMap.size > 0) {
+      applyFarmIdMigrationToData(storageData, idMigrationMap)
+    }
+  })
 
-      // Actualiza también los predios asignados al usuario autenticado en el store de sesión
-      try {
-        if (getActivePinia()) {
-          const auth = useAuthStore()
-          if (auth.currentUser && Array.isArray(auth.currentUser.farms)) {
-            let changed = false
-            const updatedFarms = auth.currentUser.farms.map((farmId) => {
-              if (idMigrationMap.has(farmId)) {
-                changed = true
-                return idMigrationMap.get(farmId)
-              }
-              return farmId
-            })
-            if (changed) {
-              auth.currentUser = {
-                ...auth.currentUser,
-                farms: Array.from(new Set(updatedFarms))
-              }
-            }
-          }
+  try {
+    if (getActivePinia()) {
+      const auth = useAuthStore()
+      if (auth.currentUser) {
+        const visibleIds = mapped.map((f) => f.id)
+        auth.currentUser = {
+          ...auth.currentUser,
+          farms: visibleIds
         }
-      } catch {
-        // Ignorar si el store no está activo
       }
     }
+  } catch {
+    // Store no activo
   }
 
   return mapped
 }
 
 /**
- * Crea un nuevo predio en POST /predios preservando metadatos locales (owner, imagen, estado).
+ * Crea un predio en Supabase. El trigger de BD asigna propietario_id y vincula al admin en usuarios_predios.
  */
 export async function createFarm(formFarm) {
-  const payload = mapFrontendFarmToBackend(formFarm)
-  const data = await apiPost('/predios', payload)
-  const rawFarm = data?.predio ?? data?.farm ?? data
-  const merged = mergeLocalFarmFields(rawFarm, formFarm)
-  return mapBackendFarmToFrontend(merged, { syncStorage: true })
+  const payload = mapFrontendFarmToSupabase(formFarm, true)
+  const { data: created, error } = await supabase
+    .from('predios')
+    .insert(payload)
+    .select()
+    .single()
+
+  if (error) throw new Error(error.message)
+
+  const mapped = mapSupabaseFarmToFrontend(created, formFarm)
+  upsertFarmInStorage(mapped)
+
+  try {
+    if (getActivePinia()) {
+      const auth = useAuthStore()
+      if (auth.currentUser && Array.isArray(auth.currentUser.farms)) {
+        auth.currentUser = {
+          ...auth.currentUser,
+          farms: Array.from(new Set([...auth.currentUser.farms, mapped.id]))
+        }
+      }
+    }
+  } catch {
+    // Store no activo
+  }
+
+  return mapped
 }
 
 /**
- * Actualiza un predio existente mediante PATCH /predios/:id y sincroniza el storage local.
+ * Actualiza un predio existente en Supabase (solo permitido por RLS para el admin_productor dueño).
  */
 export async function updateFarm(id, formFarm) {
-  const payload = mapFrontendFarmToBackend(formFarm)
-  const data = await apiPatch(`/predios/${id}`, payload)
-  const rawFarm = data?.predio ?? data?.farm ?? data
-  const merged = mergeLocalFarmFields(rawFarm, formFarm)
-  return mapBackendFarmToFrontend(merged, { syncStorage: true })
+  const payload = mapFrontendFarmToSupabase(formFarm, false)
+  const { data: updated, error } = await supabase
+    .from('predios')
+    .update(payload)
+    .eq('id', id)
+    .select()
+    .single()
+
+  if (error) throw new Error(error.message)
+
+  const mapped = mapSupabaseFarmToFrontend(updated, formFarm)
+  upsertFarmInStorage(mapped)
+  return mapped
 }
 
 /**
- * Activa o desactiva un predio en PATCH /predios/:id/estado y actualiza su registro local.
+ * Activa o desactiva un predio en Supabase.
  */
 export async function changeFarmStatus(id, active) {
-  const data = await apiPatch(`/predios/${id}/estado`, { estado: Boolean(active) })
-  const rawFarm = data?.predio ?? data?.farm ?? data
-  const merged = {
-    ...rawFarm,
-    estado: Boolean(active),
-    status: active ? 'Activo' : 'Inactivo'
+  const { data: updated, error } = await supabase
+    .from('predios')
+    .update({ activo: Boolean(active) })
+    .eq('id', id)
+    .select()
+    .single()
+
+  if (error) throw new Error(error.message)
+
+  const mapped = mapSupabaseFarmToFrontend(updated)
+  upsertFarmInStorage(mapped)
+  return mapped
+}
+
+/**
+ * Catálogo territorial: departamentos y municipios (Santander / San Gil por defecto).
+ */
+export async function fetchDepartmentsAndMunicipalities() {
+  const [{ data: departamentos, error: depErr }, { data: municipios, error: munErr }] = await Promise.all([
+    supabase.from('departamentos').select('id, codigo_dane, nombre').order('nombre', { ascending: true }),
+    supabase.from('municipios').select('id, departamento_id, codigo_dane, nombre, es_por_defecto').order('nombre', { ascending: true })
+  ])
+
+  if (depErr) throw new Error(depErr.message)
+  if (munErr) throw new Error(munErr.message)
+
+  return {
+    departamentos: departamentos || [],
+    municipios: municipios || []
   }
-  return mapBackendFarmToFrontend(merged, { syncStorage: true })
+}
+
+/**
+ * Consulta los ciclos productivos enriquecidos con su lote y predio desde vista_ciclos_predio.
+ */
+export async function fetchCyclesWithFarmContext(predioId = null) {
+  let query = supabase
+    .from('vista_ciclos_predio')
+    .select('*')
+    .order('fecha_inicio', { ascending: false })
+
+  if (predioId) {
+    query = query.eq('predio_id', predioId)
+  }
+
+  const { data, error } = await query
+  if (error) throw new Error(error.message)
+  return data || []
 }
 
 export default {
   fetchFarms,
   createFarm,
   updateFarm,
-  changeFarmStatus
+  changeFarmStatus,
+  fetchDepartmentsAndMunicipalities,
+  fetchCyclesWithFarmContext
 }
