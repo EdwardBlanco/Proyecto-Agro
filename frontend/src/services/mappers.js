@@ -2,7 +2,7 @@
  * Adaptadores bidireccionales entre los esquemas del backend (MongoDB / API REST en español)
  * y el modelo interno del frontend (en inglés), incluyendo la sincronización con storage.js.
  */
-import { getRecords, saveRecord, setRecords } from '@/services/storage'
+import { batchUpdateStorage, getRecords, saveRecord, setRecords } from '@/services/storage'
 
 // Diccionario de equivalencias entre roles del backend y nombres de rol en la UI del frontend
 export const BACKEND_TO_FRONTEND_ROLE = {
@@ -191,46 +191,36 @@ export function mapFrontendUserToBackend(frontendUser = {}, { isCreate = false }
  * Actualiza referencias locales de farmId en lotes, ciclos, telemetría y usuarios
  * cuando un predio demo pasa a tener su ObjectId real proveniente de MongoDB.
  */
+export function applyFarmIdMigrationToData(data, idMigrationMap) {
+  if (!data || !idMigrationMap || idMigrationMap.size === 0) return
+
+  for (const entity of ['lots', 'cycles', 'telemetry']) {
+    if (!Array.isArray(data[entity])) continue
+    data[entity] = data[entity].map((item) =>
+      item.farmId && idMigrationMap.has(item.farmId)
+        ? { ...item, farmId: idMigrationMap.get(item.farmId) }
+        : item
+    )
+  }
+
+  if (Array.isArray(data.users)) {
+    data.users = data.users.map((user) => {
+      if (!Array.isArray(user.farms)) return user
+      const nextFarms = user.farms.map((farmId) =>
+        idMigrationMap.has(farmId) ? idMigrationMap.get(farmId) : farmId
+      )
+      return { ...user, farms: Array.from(new Set(nextFarms)) }
+    })
+  }
+}
+
 export function migrateFarmIdReferences(idMigrationMap) {
   if (!idMigrationMap || idMigrationMap.size === 0) return
 
   try {
-    for (const entity of ['lots', 'cycles', 'telemetry']) {
-      const records = getRecords(entity)
-      let changed = false
-      const updated = records.map((item) => {
-        if (item.farmId && idMigrationMap.has(item.farmId)) {
-          changed = true
-          return { ...item, farmId: idMigrationMap.get(item.farmId) }
-        }
-        return item
-      })
-      if (changed) {
-        setRecords(entity, updated)
-      }
-    }
-
-    const users = getRecords('users')
-    let usersChanged = false
-    const updatedUsers = users.map((user) => {
-      if (!Array.isArray(user.farms)) return user
-      let hasMapped = false
-      const nextFarms = user.farms.map((farmId) => {
-        if (idMigrationMap.has(farmId)) {
-          hasMapped = true
-          return idMigrationMap.get(farmId)
-        }
-        return farmId
-      })
-      if (hasMapped) {
-        usersChanged = true
-        return { ...user, farms: Array.from(new Set(nextFarms)) }
-      }
-      return user
+    batchUpdateStorage((data) => {
+      applyFarmIdMigrationToData(data, idMigrationMap)
     })
-    if (usersChanged) {
-      setRecords('users', updatedUsers)
-    }
   } catch {
     // Ignorar errores de sincronización local
   }
@@ -422,11 +412,13 @@ export function mapBackendFarmToFrontend(backendFarm, { syncStorage = true } = {
   if (syncStorage && mappedFarm.id) {
     try {
       if (existingFarm && existingFarm.id && existingFarm.id !== mappedFarm.id) {
-        const updatedFarms = getRecords('farms').map((f) =>
-          f.id === existingFarm.id ? mappedFarm : f
-        )
-        setRecords('farms', updatedFarms)
-        migrateFarmIdReferences(new Map([[existingFarm.id, mappedFarm.id]]))
+        const idMap = new Map([[existingFarm.id, mappedFarm.id]])
+        batchUpdateStorage((data) => {
+          data.farms = (data.farms ?? []).map((f) =>
+            f.id === existingFarm.id ? mappedFarm : f
+          )
+          applyFarmIdMigrationToData(data, idMap)
+        })
       } else {
         saveRecord('farms', mappedFarm)
       }

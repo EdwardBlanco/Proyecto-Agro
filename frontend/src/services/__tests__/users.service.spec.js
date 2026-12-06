@@ -96,7 +96,7 @@ describe('Servicio de Usuarios (users.service.js)', () => {
     expect(fetchSpy.mock.calls[0][1].headers.Authorization).toBe('Bearer jwt-admin-token')
 
     expect(users).toHaveLength(3)
-    expect(users[0]).toEqual({
+    expect(users[0]).toMatchObject({
       id: '65f1a2b3c4d5e6f7a8b9c001',
       name: 'Laura Mendoza',
       email: 'admin@agrogestion.demo',

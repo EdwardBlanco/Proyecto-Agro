@@ -9,6 +9,7 @@ import { getRecord, getRecords } from '@/services/storage'
 import { useAuthStore } from '@/stores/auth'
 import { canWrite } from '@/services/permissions'
 import { harvestKilograms } from '@/services/production'
+import { getActiveCarenciaForCycle } from '@/services/carencia'
 import BackButton from '@/components/BackButton.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 
@@ -25,14 +26,7 @@ const cycle = computed(() => {
 const crop = computed(() => getRecord('crops', cycle.value?.cropId))
 const farm = computed(() => getRecord('farms', cycle.value?.farmId))
 const lot = computed(() => getRecord('lots', cycle.value?.lotId))
-const activities = computed(() => getRecords('activities')
-  .filter((item) => item.cycleId === cycle.value?.id)
-  .filter((item) => {
-    if (auth.currentUser?.role !== 'Operario') return true
-    return [auth.currentUser.id, auth.currentUser.name]
-      .filter(Boolean)
-      .some((identity) => String(identity) === String(item.responsible ?? '').trim())
-  }))
+const activities = computed(() => getRecords('activities').filter((item) => item.cycleId === cycle.value?.id))
 const harvests = computed(() => getRecords('harvests').filter((item) => item.cycleId === cycle.value?.id))
 const nurseries = computed(() => getRecords('nurseries').filter((item) => item.cycleId === cycle.value?.id))
 const laborCount = computed(() => activities.value.filter((item) => item.kind === 'Labor').length)
@@ -43,6 +37,8 @@ const cycleInputs = computed(() => hasInputLink.value
   ? crop.value.inputs.map((id) => getRecord('inputs', id)).filter(Boolean)
   : [])
 const canAddRecords = computed(() => canWrite(auth.currentUser, 'activities'))
+const canAddHarvest = computed(() => canWrite(auth.currentUser, 'harvests'))
+const activeCarenciaLock = computed(() => cycle.value ? getActiveCarenciaForCycle(cycle.value.id) : null)
 const total = computed(() => harvests.value.reduce((sum, item) => sum + harvestKilograms(item), 0))
 
 /**
@@ -58,15 +54,20 @@ function formatDate(value) {
 
 <template>
   <q-page v-if="cycle" class="page-content cycle-detail-page">
-    <BackButton label="Volver a ciclos" :to="{ name: 'cycles' }" />
+    <BackButton :to="{ name: 'cycles' }" label="Volver a ciclos" />
     <div class="cycle-detail-status"><StatusBadge :status="cycle.status" /></div>
-    <div class="cycle-metric-grid"><q-card flat bordered><small>Área sembrada</small><strong>{{ cycle.area !== null && cycle.area !== undefined && cycle.area !== '' ? `${Number(cycle.area).toLocaleString('es-CO', { maximumFractionDigits: 2 })} HA` : 'Sin datos registrados' }}</strong><small>HA = Hectáreas</small></q-card><q-card flat bordered><small>Meta de producción</small><strong>{{ cycle.target !== null && cycle.target !== undefined && cycle.target !== '' ? `${Number(cycle.target).toLocaleString('es-CO')} kg` : 'Sin datos registrados' }}</strong></q-card><q-card flat bordered><small>Cosecha acumulada</small><strong>{{ total.toLocaleString('es-CO') }} kg</strong></q-card><q-card flat bordered><small>Fecha de inicio</small><strong>{{ formatDate(cycle.startDate) }}</strong></q-card><q-card flat bordered><small>Fecha estimada de finalización</small><strong>{{ formatDate(cycle.estimatedEndDate) }}</strong></q-card></div>
+    <div class="cycle-metric-grid"><q-card flat bordered><small>Área sembrada</small><strong>{{ cycle.area !== null && cycle.area !== undefined && cycle.area !== '' ? `${Number(cycle.area).toLocaleString('es-CO', { maximumFractionDigits: 2 })} HA` : 'Sin datos registrados' }}</strong><small>HA = Hectáreas</small></q-card><q-card flat bordered><small>Meta de producción</small><strong>{{ cycle.target !== null && cycle.target !== undefined && cycle.target !== '' ? `${Number(cycle.target).toLocaleString('es-CO')} kg` : 'Sin datos registrados' }}</strong></q-card><q-card flat bordered><small>Cosecha acumulada</small><strong>{{ total.toLocaleString('es-CO') }} kg</strong></q-card><q-card flat bordered><small>Fecha de inicio</small><strong>{{ formatDate(cycle.startDate) }}</strong></q-card></div>
     <div class="cycle-related-summary">
       <div><span>Labores asociadas</span><strong>{{ laborCount }}</strong><small>Registros de labor vinculados a este ciclo.</small></div>
       <div><span>Incidencias asociadas</span><strong>{{ incidenceCount }}</strong><small>Registros de incidencia vinculados a este ciclo.</small></div>
       <div v-if="hasInputLink"><span>Insumos del cultivo</span><strong>{{ cycleInputs.length }}</strong><small>{{ cycleInputs.map((item) => item.name).join(', ') || 'Sin datos registrados' }}</small></div>
       <div><span>Cosechas asociadas</span><strong>{{ harvests.length }}</strong><small>Producción total registrada: {{ total.toLocaleString('es-CO') }} kg.</small></div>
     </div>
+    <q-banner v-if="activeCarenciaLock" rounded class="carencia-block-banner q-mb-md" role="alert">
+      <template #avatar><q-icon name="gpp_maybe" color="warning" /></template>
+      <strong>Bloqueo sanitario ICA (RF-26) · Periodo de carencia vigente</strong>
+      <div>{{ activeCarenciaLock.message }}</div>
+    </q-banner>
     <q-banner v-if="pendingLaborCount" class="cycle-pending-alert">
       <template #avatar><q-icon name="schedule" /></template>
       Hay {{ pendingLaborCount }} {{ pendingLaborCount === 1 ? 'labor pendiente' : 'labores pendientes' }} en este ciclo.
@@ -80,12 +81,16 @@ function formatDate(value) {
         <q-separator />
         <q-list v-if="activities.length">
           <q-item v-for="item in activities" :key="item.id" class="activity-row">
-            <q-item-section avatar><q-avatar :class="item.kind === 'Incidencia' ? 'activity-incidence-avatar' : 'brand-green-tint brand-green-text'" :icon="item.kind === 'Labor' ? 'task_alt' : 'warning_amber'" /></q-item-section>
-            <q-item-section><q-item-label>{{ item.type }} · {{ item.kind }}</q-item-label><q-item-label caption>{{ item.description || 'Sin datos registrados' }} · {{ item.responsible || 'Sin datos registrados' }}<template v-if="item.time"> · {{ item.time }}</template><template v-if="item.priority"> · Prioridad {{ item.priority }}</template><template v-if="item.correctiveAction"> · Seguimiento: {{ item.correctiveAction }}</template></q-item-label></q-item-section>
+            <q-item-section><q-item-label><q-icon class="decorative-inline-icon" :name="item.kind === 'Labor' ? 'task_alt' : 'warning_amber'" />{{ item.type }} · {{ item.kind }}</q-item-label><q-item-label caption>{{ item.description || 'Sin datos registrados' }} · {{ item.responsible || 'Sin datos registrados' }}</q-item-label></q-item-section>
             <q-item-section side><div class="cycle-activity-side"><span>{{ formatDate(item.date) }}</span><StatusBadge v-if="item.status" :status="item.status" /></div></q-item-section>
           </q-item>
         </q-list>
-        <div v-else class="small-empty">Este ciclo aún no tiene labores o incidencias.</div>
+        <div v-else class="small-empty">
+          Este ciclo aún no tiene labores o incidencias.
+          <div v-if="canAddRecords" class="q-mt-xs">
+            <q-btn flat no-caps dense color="primary" icon="add" label="Registrar primera actividad" :to="{ name: 'activities', query: { cycle: cycle.id } }" />
+          </div>
+        </div>
       </q-card>
       <q-card flat bordered class="panel-card">
         <q-card-section class="panel-heading">
@@ -94,22 +99,36 @@ function formatDate(value) {
         </q-card-section>
         <q-list v-if="harvests.length">
           <q-item v-for="item in harvests" :key="item.id">
-            <q-item-section avatar><q-icon name="agriculture" color="primary" /></q-item-section>
-            <q-item-section><q-item-label>{{ Number(item.quantity).toLocaleString('es-CO') }} {{ item.unit }} · {{ item.quality }}</q-item-label><q-item-label caption>{{ formatDate(item.date) }}</q-item-label></q-item-section>
+            <q-item-section><q-item-label><q-icon class="decorative-inline-icon" name="agriculture" />{{ Number(item.quantity).toLocaleString('es-CO') }} {{ item.unit }} · {{ item.quality }}</q-item-label><q-item-label caption>{{ formatDate(item.date) }}</q-item-label></q-item-section>
           </q-item>
         </q-list>
         <div v-else class="small-empty">No se han registrado cosechas.</div>
-        <q-card-actions v-if="canAddRecords" align="right"><q-btn flat no-caps color="primary" label="Registrar cosecha" :to="{ name: 'harvests', query: { cycle: cycle.id } }" /></q-card-actions>
+        <q-card-actions v-if="canAddHarvest" align="right">
+          <q-btn
+            flat
+            no-caps
+            color="primary"
+            label="Registrar cosecha"
+            :disable="Boolean(activeCarenciaLock)"
+            :to="{ name: 'harvests', query: { cycle: cycle.id } }"
+          >
+            <q-tooltip v-if="activeCarenciaLock">{{ activeCarenciaLock.message }}</q-tooltip>
+          </q-btn>
+        </q-card-actions>
         <q-separator />
         <q-list v-if="nurseries.length">
           <q-item v-for="item in nurseries" :key="item.id">
-            <q-item-section avatar><q-icon name="spa" color="positive" /></q-item-section>
-            <q-item-section><q-item-label>{{ item.name }}</q-item-label><q-item-label caption>{{ item.germination }} % de germinación · {{ item.status }}</q-item-label></q-item-section>
+            <q-item-section><q-item-label><q-icon class="decorative-inline-icon" name="spa" />{{ item.name }}</q-item-label><q-item-label caption>{{ item.germination }} % de germinación · {{ item.status }}</q-item-label></q-item-section>
           </q-item>
         </q-list>
-        <div v-else class="small-empty">No hay semilleros vinculados.</div>
+        <div v-else class="small-empty">
+          No hay semilleros vinculados.
+          <div v-if="canAddRecords" class="q-mt-xs">
+            <q-btn flat no-caps dense color="primary" icon="add" label="Registrar semillero" :to="{ name: 'nurseries', query: { cycle: cycle.id } }" />
+          </div>
+        </div>
       </q-card>
     </div>
   </q-page>
-  <q-page v-else class="page-content"><q-card flat bordered class="not-found"><q-icon name="search_off" /><h2>No encontramos este ciclo</h2><q-btn color="primary" unelevated no-caps label="Volver a ciclos" @click="router.push({ name: 'cycles' })" /></q-card></q-page>
+  <q-page v-else class="page-content"><BackButton :to="{ name: 'cycles' }" label="Volver a ciclos" /><q-card flat bordered class="not-found"><h2><q-icon name="search_off" />No encontramos este ciclo</h2></q-card></q-page>
 </template>

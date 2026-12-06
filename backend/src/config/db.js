@@ -21,26 +21,45 @@ export const getDatabaseStatus = () => {
   return DB_CONNECTION_STATES[stateCode] || 'unknown';
 };
 
+let connectionPromise = null;
+
 /**
  * Establece la conexión principal con MongoDB usando la URI configurada en el entorno.
- * En entornos distintos a 'test', finaliza el proceso si la conexión falla.
- * @returns {Promise<import('mongoose').Mongoose|null>} Instancia de Mongoose o null en entorno de pruebas
+ * Reutiliza la conexión activa o en curso en entornos serverless (Vercel) y evita cerrar el proceso.
+ * @returns {Promise<import('mongoose').Mongoose|null>} Instancia de Mongoose o null si falla
  */
 export const connectDB = async () => {
-  try {
-    const mongoUri = config.mongoUri || process.env.MONGO_URI || process.env.MONGODB_URI;
-    const conn = await mongoose.connect(mongoUri, {
-      serverSelectionTimeoutMS: 5000
-    });
+  if (mongoose.connection.readyState === 1) {
+    return mongoose;
+  }
+  if (connectionPromise) {
+    return connectionPromise;
+  }
+
+  const mongoUri = process.env.MONGODB_URI || process.env.MONGO_URI || config.mongoUri;
+  if (process.env.VERCEL && (!process.env.MONGODB_URI && !process.env.MONGO_URI)) {
+    console.warn('MONGODB_URI no está configurada en Vercel; omitiendo conexión a MongoDB local.');
+    return null;
+  }
+
+  connectionPromise = mongoose.connect(mongoUri, {
+    serverSelectionTimeoutMS: 5000
+  }).then((conn) => {
     console.log("MongoDB conectado correctamente");
     return conn;
-  } catch (error) {
+  }).catch((error) => {
     console.error("Error al conectar a MongoDB:", error.message);
-    if (config.nodeEnv !== "test") {
+    if (config.nodeEnv !== "test" && !process.env.VERCEL) {
       process.exit(1);
     }
     return null;
-  }
+  }).finally(() => {
+    if (mongoose.connection.readyState !== 1) {
+      connectionPromise = null;
+    }
+  });
+
+  return connectionPromise;
 };
 
 /**

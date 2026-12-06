@@ -6,11 +6,11 @@
 import { getActivePinia } from 'pinia'
 import { apiGet, apiPatch, apiPost } from '@/services/api'
 import {
+  applyFarmIdMigrationToData,
   mapBackendFarmToFrontend,
-  mapFrontendFarmToBackend,
-  migrateFarmIdReferences
+  mapFrontendFarmToBackend
 } from '@/services/mappers'
-import { getRecords, setRecords } from '@/services/storage'
+import { batchUpdateStorage, getRecords } from '@/services/storage'
 import { useAuthStore } from '@/stores/auth'
 
 function mergeLocalFarmFields(farm, formFarm) {
@@ -69,10 +69,14 @@ export async function fetchFarms(params = { limit: 100 }) {
   }
 
   if (mapped.length > 0) {
-    setRecords('farms', mapped)
+    batchUpdateStorage((data) => {
+      data.farms = mapped
+      if (idMigrationMap.size > 0) {
+        applyFarmIdMigrationToData(data, idMigrationMap)
+      }
+    })
 
     if (idMigrationMap.size > 0) {
-      migrateFarmIdReferences(idMigrationMap)
 
       // Actualiza también los predios asignados al usuario autenticado en el store de sesión
       try {
