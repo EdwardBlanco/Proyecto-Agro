@@ -1,142 +1,171 @@
-/**
- * Servicio de usuarios conectado a la API (/usuarios).
- * Sincroniza los usuarios del backend con storage.js, migra referencias de propietario
- * en los predios locales y mantiene actualizado al usuario autenticado en auth.js.
- */
 import { getActivePinia } from 'pinia'
-import { apiGet, apiPatch, apiPost } from '@/services/api'
-import { mapBackendUserToFrontend, mapFrontendUserToBackend } from '@/services/mappers'
-import { getRecords, setRecords } from '@/services/storage'
+import { supabase } from '@/services/supabase'
+import { setRecords } from '@/services/storage'
 import { useAuthStore } from '@/stores/auth'
 
-/**
- * Consulta GET /usuarios, deduplica registros, actualiza la colección local de usuarios
- * y migra el campo owner de los predios si el ID del usuario cambió al sincronizar con MongoDB.
- */
-export async function fetchUsers(params = { limit: 100 }) {
-  const data = await apiGet('/usuarios', { params })
-  const rawUsers = Array.isArray(data) ? data : (data?.usuarios ?? [])
-  const previousUsers = getRecords('users')
-  const idMigrationMap = new Map()
+function mapPerfilToFrontend(perfil, asignaciones = []) {
+  const activeFarms = asignaciones
+    .filter((a) => a.activo !== false)
+    .map((a) => a.predio_id)
 
-  const mapped = []
-  const seenEmails = new Set()
-  const seenIds = new Set()
-
-  for (const rawUser of rawUsers) {
-    const mappedUser = mapBackendUserToFrontend(rawUser, { syncStorage: false })
-    if (!mappedUser || !mappedUser.id) continue
-
-    const emailKey = String(mappedUser.email || '').trim().toLowerCase()
-    if (seenIds.has(mappedUser.id) || (emailKey && seenEmails.has(emailKey))) {
-      continue
-    }
-
-    const oldMatch = previousUsers.find(
-      (u) =>
-        (emailKey && String(u.email || '').trim().toLowerCase() === emailKey) ||
-        String(u.id) === String(mappedUser.id)
-    )
-    if (oldMatch && oldMatch.id && oldMatch.id !== mappedUser.id) {
-      idMigrationMap.set(oldMatch.id, mappedUser.id)
-    }
-
-    seenIds.add(mappedUser.id)
-    if (emailKey) seenEmails.add(emailKey)
-    mapped.push(mappedUser)
+  return {
+    id: perfil.id,
+    authUserId: perfil.auth_user_id || null,
+    name: perfil.nombre_completo,
+    email: perfil.correo,
+    role: String(perfil.rol || '').toUpperCase(),
+    eppExpiresAt: perfil.fecha_vencimiento_epp || null,
+    eppStatus: perfil.fecha_vencimiento_epp && new Date(perfil.fecha_vencimiento_epp) >= new Date()
+      ? 'Vigente'
+      : 'Vencido / Sin registro',
+    active: perfil.activo !== false,
+    farms: activeFarms
   }
+}
+
+export async function fetchUsers() {
+  const { data: perfiles, error } = await supabase
+    .from('perfiles_usuarios')
+    .select('id, auth_user_id, nombre_completo, correo, rol, fecha_vencimiento_epp, activo, creado_en')
+    .order('nombre_completo', { ascending: true })
+
+  if (error) throw new Error(error.message)
+
+  const { data: asignaciones, error: asigError } = await supabase
+    .from('usuarios_predios')
+    .select('usuario_id, predio_id, activo')
+
+  if (asigError) throw new Error(asigError.message)
+
+  const mapped = (perfiles || []).map((p) => {
+    const userAsig = (asignaciones || []).filter((a) => a.usuario_id === p.id)
+    return mapPerfilToFrontend(p, userAsig)
+  })
 
   setRecords('users', mapped)
 
-  // Reasigna el owner de los predios locales cuando el usuario pasa de ID demo a ObjectId real
-  if (idMigrationMap.size > 0) {
-    try {
-      const farms = getRecords('farms')
-      let farmsChanged = false
-      const updatedFarms = farms.map((farm) => {
-        if (idMigrationMap.has(farm.owner)) {
-          farmsChanged = true
-          return { ...farm, owner: idMigrationMap.get(farm.owner) }
-        }
-        return farm
-      })
-      if (farmsChanged) {
-        setRecords('farms', updatedFarms)
-      }
-    } catch {
-      // Ignorar errores de actualización de predios locales
-    }
-  }
-
-  // Sincroniza los datos del usuario autenticado en Pinia si está presente en el listado
   try {
     if (getActivePinia()) {
       const auth = useAuthStore()
       if (auth.currentUser) {
-        const currentEmail = String(auth.currentUser.email || '').trim().toLowerCase()
-        const syncedCurrent = mapped.find(
-          (u) =>
-            u.id === auth.currentUser.id ||
-            (currentEmail && String(u.email || '').trim().toLowerCase() === currentEmail)
-        )
-        if (syncedCurrent) {
-          auth.currentUser = syncedCurrent
-        }
+        const synced = mapped.find((u) => u.id === auth.currentUser.id)
+        if (synced) auth.currentUser = synced
       }
     }
   } catch {
-    // Ignorar si el store no está activo
+    // Store no activo
   }
 
   return mapped
 }
 
-/**
- * Crea un usuario en POST /usuarios y conserva localmente los predios asignados en el formulario.
- */
+export async function syncUserFarms(usuarioId, targetFarmIds = []) {
+  const { data: actuales, error } = await supabase
+    .from('usuarios_predios')
+    .select('id, predio_id, activo')
+    .eq('usuario_id', usuarioId)
+
+  if (error) throw new Error(error.message)
+
+  const targetSet = new Set(targetFarmIds)
+  const actualesMap = new Map((actuales || []).map((r) => [r.predio_id, r]))
+
+  // Activar o insertar predios seleccionados
+  for (const predioId of targetSet) {
+    const existing = actualesMap.get(predioId)
+    if (existing) {
+      if (!existing.activo) {
+        await supabase
+          .from('usuarios_predios')
+          .update({ activo: true })
+          .eq('id', existing.id)
+      }
+    } else {
+      await supabase
+        .from('usuarios_predios')
+        .insert({ usuario_id: usuarioId, perfil_id: usuarioId, predio_id: predioId, activo: true })
+    }
+  }
+
+  // Desactivar predios desmarcados (conservando historial de relevos)
+  for (const row of actuales || []) {
+    if (!targetSet.has(row.predio_id) && row.activo) {
+      await supabase
+        .from('usuarios_predios')
+        .update({ activo: false })
+        .eq('id', row.id)
+    }
+  }
+}
+
 export async function createUser(formUser) {
-  const payload = mapFrontendUserToBackend(formUser, { isCreate: true })
-  const data = await apiPost('/usuarios', payload)
-  const rawUser = data?.usuario ?? data?.user ?? data
-  const merged = {
-    ...rawUser,
-    ...(Array.isArray(formUser?.farms) ? { farms: formUser.farms } : {}),
-    ...(formUser?.eppStatus !== undefined ? { eppStatus: formUser.eppStatus } : {}),
-    ...(formUser?.eppDeliveredAt !== undefined ? { eppDeliveredAt: formUser.eppDeliveredAt } : {}),
-    ...(Array.isArray(formUser?.trainingRecords) ? { trainingRecords: formUser.trainingRecords } : {})
+  const payload = {
+    nombre_completo: String(formUser.name || '').trim(),
+    correo: String(formUser.email || '').trim().toLowerCase(),
+    rol: String(formUser.role || 'OPERARIO_CAMPO').toLowerCase(),
+    fecha_vencimiento_epp: formUser.eppExpiresAt || null,
+    activo: formUser.active !== false
   }
-  return mapBackendUserToFrontend(merged, { syncStorage: true })
+
+  const { data: creado, error } = await supabase
+    .from('perfiles_usuarios')
+    .insert(payload)
+    .select()
+    .single()
+
+  if (error) throw new Error(error.message)
+
+  if (Array.isArray(formUser.farms) && formUser.farms.length > 0) {
+    await syncUserFarms(creado.id, formUser.farms)
+  }
+
+  await fetchUsers()
+  return mapPerfilToFrontend(creado, (formUser.farms || []).map((id) => ({ predio_id: id, activo: true })))
 }
 
-/**
- * Actualiza un usuario existente en PATCH /usuarios/:id y sincroniza su copia local.
- */
 export async function updateUser(id, formUser) {
-  const payload = mapFrontendUserToBackend(formUser, { isCreate: false })
-  const data = await apiPatch(`/usuarios/${id}`, payload)
-  const rawUser = data?.usuario ?? data?.user ?? data
-  const merged = {
-    ...rawUser,
-    ...(Array.isArray(formUser?.farms) ? { farms: formUser.farms } : {}),
-    ...(formUser?.eppStatus !== undefined ? { eppStatus: formUser.eppStatus } : {}),
-    ...(formUser?.eppDeliveredAt !== undefined ? { eppDeliveredAt: formUser.eppDeliveredAt } : {}),
-    ...(Array.isArray(formUser?.trainingRecords) ? { trainingRecords: formUser.trainingRecords } : {})
+  const payload = {
+    ...(formUser.name !== undefined ? { nombre_completo: String(formUser.name).trim() } : {}),
+    ...(formUser.email !== undefined ? { correo: String(formUser.email).trim().toLowerCase() } : {}),
+    ...(formUser.role !== undefined ? { rol: String(formUser.role).toLowerCase() } : {}),
+    ...(formUser.eppExpiresAt !== undefined ? { fecha_vencimiento_epp: formUser.eppExpiresAt || null } : {}),
+    ...(formUser.active !== undefined ? { activo: Boolean(formUser.active) } : {})
   }
-  return mapBackendUserToFrontend(merged, { syncStorage: true })
+
+  const { data: actualizado, error } = await supabase
+    .from('perfiles_usuarios')
+    .update(payload)
+    .eq('id', id)
+    .select()
+    .single()
+
+  if (error) throw new Error(error.message)
+
+  if (Array.isArray(formUser.farms)) {
+    await syncUserFarms(id, formUser.farms)
+  }
+
+  await fetchUsers()
+  return mapPerfilToFrontend(actualizado, (formUser.farms || []).map((pid) => ({ predio_id: pid, activo: true })))
 }
 
-/**
- * Cambia el estado activo/inactivo de un usuario mediante PATCH /usuarios/:id/estado.
- */
 export async function changeUserStatus(id, active) {
-  const data = await apiPatch(`/usuarios/${id}/estado`, { estado: Boolean(active) })
-  const rawUser = data?.usuario ?? data?.user ?? data
-  return mapBackendUserToFrontend(rawUser, { syncStorage: true })
+  const { data: actualizado, error } = await supabase
+    .from('perfiles_usuarios')
+    .update({ activo: Boolean(active) })
+    .eq('id', id)
+    .select()
+    .single()
+
+  if (error) throw new Error(error.message)
+  await fetchUsers()
+  return mapPerfilToFrontend(actualizado)
 }
 
 export default {
   fetchUsers,
   createUser,
   updateUser,
-  changeUserStatus
+  changeUserStatus,
+  syncUserFarms
 }
