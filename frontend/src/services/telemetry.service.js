@@ -1,9 +1,18 @@
 import { supabase } from '@/services/supabase'
 
 const isTestEnv = import.meta.env?.MODE === 'test'
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+function isUuid(value) {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim())
+}
 
 export async function fetchTelemetryData(unidadId, cicloId) {
-  if (supabase && !isTestEnv) {
+  const validUnidadId = isUuid(unidadId) ? unidadId.trim() : null
+  const validCicloId = isUuid(cicloId) ? cicloId.trim() : null
+  const hasNonUuidFilter = (unidadId != null && !validUnidadId) || (cicloId != null && !validCicloId)
+
+  if (supabase && !isTestEnv && !hasNonUuidFilter) {
     try {
       let query = supabase
         .from('telemetria_lecturas')
@@ -11,8 +20,8 @@ export async function fetchTelemetryData(unidadId, cicloId) {
         .order('registrado_en', { ascending: false })
         .limit(30)
 
-      if (unidadId) query = query.eq('unidad_id', unidadId)
-      if (cicloId) query = query.eq('ciclo_id', cicloId)
+      if (validUnidadId) query = query.eq('unidad_id', validUnidadId)
+      if (validCicloId) query = query.eq('ciclo_id', validCicloId)
 
       const { data: lecturas, error: lecturasErr } = await query
       if (lecturasErr) throw lecturasErr
@@ -23,8 +32,8 @@ export async function fetchTelemetryData(unidadId, cicloId) {
         .order('ejecutado_en', { ascending: false })
         .limit(10)
 
-      if (unidadId) actQuery = actQuery.eq('unidad_id', unidadId)
-      if (cicloId) actQuery = actQuery.eq('ciclo_id', cicloId)
+      if (validUnidadId) actQuery = actQuery.eq('unidad_id', validUnidadId)
+      if (validCicloId) actQuery = actQuery.eq('ciclo_id', validCicloId)
 
       const { data: actuadores, error: actErr } = await actQuery
       if (actErr) throw actErr
@@ -50,7 +59,7 @@ export async function fetchTelemetryData(unidadId, cicloId) {
     }
   }
 
-  if (cicloId === 2) {
+  if (Number(cicloId) === 2) {
     return {
       humedadSueloHortalizas: 54.0,
       electrovalvulaRiegoHortalizas: false,

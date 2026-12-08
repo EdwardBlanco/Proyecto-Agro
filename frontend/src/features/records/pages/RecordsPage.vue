@@ -1697,21 +1697,14 @@ watch(() => [route.name, route.params.farmId, route.query.cycle, route.query.cre
             </template>
             <template v-else-if="config.entity === 'crops'">
               <img class="record-card-cover" :src="row.image || lotPlaceholder" :alt="`Cultivo ${row.name}`" />
-              <q-card-section class="crop-card-content crop-card-summary">
-                <h2>{{ row.name || missingData }}</h2>
+              <q-card-section class="crop-card-content crop-card-summary crop-card-body-grow">
+                <h2 :title="row.name || missingData">{{ row.name || missingData }}</h2>
+                <p class="crop-card-subtitle" :title="row.category || missingData">{{ row.category || missingData }}<span v-if="row.variety"> · {{ row.variety }}</span></p>
               </q-card-section>
-              <q-expansion-item dense expand-separator label="Información del cultivo" class="visual-card-expansion">
-              <q-card-section class="crop-card-content">
-                <div class="crop-card-detail"><span>Variedad</span><strong>{{ row.variety || missingData }}</strong></div>
-                <div class="crop-card-detail"><span>Etapas fenológicas</span><strong>{{ row.stages || missingData }}</strong></div>
-                <div class="crop-card-detail"><span>Categoría</span><strong>{{ row.category || missingData }}</strong></div>
-                <div class="crop-card-detail"><span>Insumos asociados</span><strong>{{ row.inputsLabel || 'Sin insumos' }}</strong></div>
-              </q-card-section>
-              </q-expansion-item>
-              <q-card-actions class="compact-card-actions">
-                <q-btn flat round dense icon="visibility" aria-label="Ver detalle del cultivo" class="detail-card-button" @click="openDetail(row)" />
-                <q-btn v-if="canEdit" flat round dense icon="edit" color="primary" aria-label="Editar cultivo" @click="openEdit(row)"><q-tooltip>Editar</q-tooltip></q-btn>
-                <q-btn v-if="canEdit" flat round dense icon="delete_outline" color="negative" aria-label="Eliminar cultivo" @click="confirmDelete(row)"><q-tooltip>Eliminar</q-tooltip></q-btn>
+              <q-card-actions class="compact-card-actions crop-card-actions-aligned">
+                <q-btn flat round dense icon="visibility" aria-label="Ver detalle del cultivo" :title="`Ver detalle de ${row.name || 'cultivo'}`" class="detail-card-button" @click="openDetail(row)"><q-tooltip>Ver detalle</q-tooltip></q-btn>
+                <q-btn v-if="canEdit" flat round dense icon="edit" color="primary" aria-label="Editar cultivo" :title="`Editar ${row.name || 'cultivo'}`" @click="openEdit(row)"><q-tooltip>Editar</q-tooltip></q-btn>
+                <q-btn v-if="canEdit" flat round dense icon="delete_outline" color="negative" aria-label="Eliminar cultivo" :title="`Eliminar ${row.name || 'cultivo'}`" @click="confirmDelete(row)"><q-tooltip>Eliminar</q-tooltip></q-btn>
               </q-card-actions>
             </template>
             <template v-else>
@@ -1966,3 +1959,47 @@ watch(() => [route.name, route.params.farmId, route.query.cycle, route.query.cre
 
   </q-page>
 </template>
+
+<style scoped>
+.record-card-grid > * {
+  display: flex;
+  flex-direction: column;
+}
+
+.record-card-grid .record-mobile-card,
+.record-card-grid :deep(.shared-empty-state) {
+  flex: 1 1 auto;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.record-card-grid .record-mobile-card > :last-child,
+.record-card-grid :deep(.shared-empty-state .q-btn) {
+  margin-top: auto;
+}
+
+.crop-card-body-grow {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+}
+
+.crop-card-subtitle {
+  margin: 4px 0 0;
+  font-size: 0.85rem;
+  opacity: 0.8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.crop-card-actions-aligned {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+</style>
