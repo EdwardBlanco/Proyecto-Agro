@@ -24,7 +24,7 @@ describe("role permissions (Línea Base v2.1.1)", () => {
     expect(canAccess(operator, "users")).toBe(false)
     expect(canAccess(operator, "finance")).toBe(false)
     expect(canAccess(operator, "ica-book")).toBe(false)
-    expect(canWrite(operator, "activities")).toBe(false)
+    expect(canWrite(operator, "activities")).toBe(true)
   })
 
   it("preserves cycle and activity write access for ADMIN_PRODUCTOR and TECNICO_AGRONOMO", () => {

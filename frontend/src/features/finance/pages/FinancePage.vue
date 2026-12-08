@@ -66,7 +66,7 @@
 import { ref, onMounted, computed } from 'vue';
 import KpiCard from '@/components/KpiCard.vue';
 import { useAuthStore } from '@/stores/auth';
-import { fetchFinanceData } from '@/services/api';
+import { fetchTelemetryData } from '@/services/telemetry.service';
 
 const authStore = useAuthStore();
 

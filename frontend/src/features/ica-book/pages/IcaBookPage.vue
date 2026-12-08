@@ -154,7 +154,7 @@ import { useQuasar } from 'quasar';
 import { useAuthStore } from '@/stores/auth';
 import StatusBadge from '@/components/StatusBadge.vue';
 import EmptyState from '@/components/EmptyState.vue';
-import { computeSha256Hex, fetchIcaBookData } from '@/services/api';
+import { computeSha256Hex, fetchIcaBookData } from '@/services/icaBook.service';
 
 const $q = useQuasar();
 const router = useRouter();
