@@ -18,7 +18,6 @@ import {
   isNotificationUnread,
   markNotificationRead
 } from '@/services/notifications'
-import { getAuthToken } from '@/services/api'
 import { changeFarmStatus, createFarm, fetchFarms, updateFarm } from '@/services/farms.service'
 import { changeUserStatus, createUser, fetchUsers, updateUser } from '@/services/users.service'
 import { entityConfig } from '@/features/records/config'
@@ -33,7 +32,6 @@ import farmPlaceholder from '@/assets/farm-placeholder.svg'
 import lotPlaceholder from '@/assets/lot-placeholder.svg'
 import parcelIllustration from '@/assets/parcel-illustration.svg'
 import RecordDetailDialog from '@/features/records/components/RecordDetailDialog.vue'
-import { getResponsibleUsers } from '@/services/mock/users'
 import { formatDateTime } from '@/services/dates'
 import { harvestKilograms } from '@/services/production'
 import { getActiveCarenciaForCycle } from '@/services/carencia'
@@ -638,9 +636,17 @@ const relationOptions = (field) => {
   if (field.entity === 'notifications' && allowed) records = records.filter((item) => allowed.includes(getRecord('lots', item.lotId)?.farmId))
   return records.map((item) => ({ ...item, label: item.name ?? item.title, value: item.id }))
 }
+const isAuthenticatedSession = computed(() => Boolean(auth.currentUser))
+
+const responsibleUserOptions = (role = null, valueField = 'id') => {
+  return getRecords('users')
+    .filter((user) => user.active)
+    .filter((user) => !role || user.role === role)
+    .map((user) => ({ label: user.name, value: user[valueField] }))
+}
 const fieldOptions = (field) => {
   if (field.type === 'ref') return relationOptions(field)
-  if (field.type === 'users') return getResponsibleUsers(field.role, field.valueField)
+  if (field.type === 'users') return responsibleUserOptions(field.role, field.valueField)
   if (field.type === 'farms') return getRecords('farms').map((farm) => ({ label: farm.name, value: farm.id }))
   if (field.key === 'role' && auth.currentUser?.role === 'Admin') {
     return (field.options || []).filter((role) => role !== 'SuperAdmin').map((role) => ({ label: role, value: role }))
@@ -859,7 +865,7 @@ function openCreate() {
     initial.kind = route.query.kind === 'Incidencia' ? 'Incidencia' : 'Labor'
     initial.responsible = auth.currentUser?.role === 'Operario'
       ? auth.currentUser.name
-      : getResponsibleUsers('Operario', 'name')[0]?.value ?? ''
+      : responsibleUserOptions('Operario', 'name')[0]?.value ?? ''
     initial.status = 'Pendiente'
     initial.date = new Date().toISOString().slice(0, 10)
   }
@@ -869,13 +875,13 @@ function openCreate() {
     initial.quantity = 1
     initial.responsible = auth.currentUser?.role === 'Operario'
       ? auth.currentUser.name
-      : getResponsibleUsers('Operario', 'name')[0]?.value ?? ''
+      : responsibleUserOptions('Operario', 'name')[0]?.value ?? ''
   }
   if (config.value.entity === 'harvests') {
     initial.quality = 'Sin clasificar'
     initial.responsible = auth.currentUser?.role === 'Operario'
       ? auth.currentUser.name
-      : getResponsibleUsers('Operario', 'name')[0]?.value ?? ''
+      : responsibleUserOptions('Operario', 'name')[0]?.value ?? ''
   }
   if (config.value.entity === 'notifications') initial.status = 'Pendiente'
   if (config.value.entity === 'harvests' || config.value.entity === 'notifications') initial.date = new Date().toISOString().slice(0, 10)
@@ -890,7 +896,7 @@ function openCreate() {
   }
   if (config.value.entity === 'lots') {
     initial.status = 'Activo'
-    initial.responsible = auth.currentUser?.id ?? getResponsibleUsers()[0]?.value ?? ''
+    initial.responsible = auth.currentUser?.id ?? responsibleUserOptions()[0]?.value ?? ''
   }
   if (config.value.entity === 'lots' && activeFarmId.value) initial.farmId = activeFarmId.value
   form.value = initial
@@ -1099,7 +1105,7 @@ async function submitForm() {
       saved = editing.value
         ? await updateUser(editing.value, value)
         : await createUser(value)
-    } else if (config.value.entity === 'farms' && getAuthToken()) {
+    } else if (config.value.entity === 'farms' && isAuthenticatedSession.value) {
       saved = editing.value
         ? await updateFarm(editing.value, value)
         : await createFarm(value)
@@ -1188,7 +1194,7 @@ async function deleteRecord() {
     let message = 'Registro eliminado.'
     if (config.value.entity === 'users') {
       const targetId = pendingDelete.value.id
-      if (localUserManagement.value || (/^user-/.test(String(targetId)) && !getAuthToken())) {
+      if (localUserManagement.value || (/^user-/.test(String(targetId)) && !isAuthenticatedSession.value)) {
         removeRecord('users', targetId)
       } else {
         await changeUserStatus(targetId, false)
@@ -1196,7 +1202,7 @@ async function deleteRecord() {
       }
     } else if (config.value.entity === 'farms') {
       const targetId = pendingDelete.value.id
-      if (/^farm-/.test(String(targetId)) && !getAuthToken()) {
+      if (/^farm-/.test(String(targetId)) && !isAuthenticatedSession.value) {
         removeRecord('farms', targetId)
       } else {
         for (const [relatedEntity, field] of [['lots', 'farmId'], ['cycles', 'farmId'], ['telemetry', 'farmId']]) {
@@ -1247,7 +1253,7 @@ onBeforeUnmount(() => {
  * Sincroniza silenciosamente usuarios y predios desde el backend al entrar en módulos dependientes.
  */
 async function syncRemoteUsersIfNeeded() {
-  if (!getAuthToken()) return
+  if (!isAuthenticatedSession.value) return
   const entity = config.value?.entity
   if ((entity === 'users' && auth.currentUser?.role === 'SuperAdmin') ||
       (entity === 'farms' && auth.currentUser?.role !== 'Operario')) {
@@ -1691,21 +1697,14 @@ watch(() => [route.name, route.params.farmId, route.query.cycle, route.query.cre
             </template>
             <template v-else-if="config.entity === 'crops'">
               <img class="record-card-cover" :src="row.image || lotPlaceholder" :alt="`Cultivo ${row.name}`" />
-              <q-card-section class="crop-card-content crop-card-summary">
-                <h2>{{ row.name || missingData }}</h2>
+              <q-card-section class="crop-card-content crop-card-summary crop-card-body-grow">
+                <h2 :title="row.name || missingData">{{ row.name || missingData }}</h2>
+                <p class="crop-card-subtitle" :title="row.category || missingData">{{ row.category || missingData }}<span v-if="row.variety"> · {{ row.variety }}</span></p>
               </q-card-section>
-              <q-expansion-item dense expand-separator label="Información del cultivo" class="visual-card-expansion">
-              <q-card-section class="crop-card-content">
-                <div class="crop-card-detail"><span>Variedad</span><strong>{{ row.variety || missingData }}</strong></div>
-                <div class="crop-card-detail"><span>Etapas fenológicas</span><strong>{{ row.stages || missingData }}</strong></div>
-                <div class="crop-card-detail"><span>Categoría</span><strong>{{ row.category || missingData }}</strong></div>
-                <div class="crop-card-detail"><span>Insumos asociados</span><strong>{{ row.inputsLabel || 'Sin insumos' }}</strong></div>
-              </q-card-section>
-              </q-expansion-item>
-              <q-card-actions class="compact-card-actions">
-                <q-btn flat round dense icon="visibility" aria-label="Ver detalle del cultivo" class="detail-card-button" @click="openDetail(row)" />
-                <q-btn v-if="canEdit" flat round dense icon="edit" color="primary" aria-label="Editar cultivo" @click="openEdit(row)"><q-tooltip>Editar</q-tooltip></q-btn>
-                <q-btn v-if="canEdit" flat round dense icon="delete_outline" color="negative" aria-label="Eliminar cultivo" @click="confirmDelete(row)"><q-tooltip>Eliminar</q-tooltip></q-btn>
+              <q-card-actions class="compact-card-actions crop-card-actions-aligned">
+                <q-btn flat round dense icon="visibility" aria-label="Ver detalle del cultivo" :title="`Ver detalle de ${row.name || 'cultivo'}`" class="detail-card-button" @click="openDetail(row)"><q-tooltip>Ver detalle</q-tooltip></q-btn>
+                <q-btn v-if="canEdit" flat round dense icon="edit" color="primary" aria-label="Editar cultivo" :title="`Editar ${row.name || 'cultivo'}`" @click="openEdit(row)"><q-tooltip>Editar</q-tooltip></q-btn>
+                <q-btn v-if="canEdit" flat round dense icon="delete_outline" color="negative" aria-label="Eliminar cultivo" :title="`Eliminar ${row.name || 'cultivo'}`" @click="confirmDelete(row)"><q-tooltip>Eliminar</q-tooltip></q-btn>
               </q-card-actions>
             </template>
             <template v-else>
@@ -1960,3 +1959,47 @@ watch(() => [route.name, route.params.farmId, route.query.cycle, route.query.cre
 
   </q-page>
 </template>
+
+<style scoped>
+.record-card-grid > * {
+  display: flex;
+  flex-direction: column;
+}
+
+.record-card-grid .record-mobile-card,
+.record-card-grid :deep(.shared-empty-state) {
+  flex: 1 1 auto;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.record-card-grid .record-mobile-card > :last-child,
+.record-card-grid :deep(.shared-empty-state .q-btn) {
+  margin-top: auto;
+}
+
+.crop-card-body-grow {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+}
+
+.crop-card-subtitle {
+  margin: 4px 0 0;
+  font-size: 0.85rem;
+  opacity: 0.8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.crop-card-actions-aligned {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+</style>

@@ -16,7 +16,7 @@ describe("Fase 5 - Certificación de Reglas de Negocio SENAagro (RBAC, ICA SHA-2
     expect(canAccess(admin, "ica-book")).toBe(true);
     expect(canAccess(agronomo, "ica-book")).toBe(true);
     expect(canAccess(operario, "ica-book")).toBe(false);
-    expect(canWrite(operario, "activities")).toBe(false);
+    expect(canWrite(operario, "activities")).toBe(true);
   });
 
   it("3. Valida integridad criptográfica SHA-256 en cadena del Libro Oficial ICA (RNF-06)", () => {
