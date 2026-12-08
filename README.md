@@ -1,76 +1,125 @@
-# SENAgro — frontend
+# SENAagro — Plataforma Integral de Gestión Agropecuaria, Trazabilidad BPA y Agrotrónica
 
-Aplicación web de demostración para consultar y gestionar registros agrícolas. Este README cubre únicamente el frontend; el backend se mantiene separado y fuera del alcance de este proyecto.
+**SENAagro** es una solución tecnológica de gestión agropecuaria proactiva diseñada para productores rurales de **San Gil, Socorro y el departamento de Santander (Colombia)**. El sistema articula planificación fenológica, monitoreo agrotrónico (IoT), cumplimiento normativo de **Buenas Prácticas Agrícolas (BPA) del ICA** y control de rentabilidad financiera por unidad productiva.
 
-## Requisitos e inicialización
+> **Proyecto de Grado — Programa Tecnología en Análisis y Desarrollo de Software (ADSO)**  
+> **Centro de Formación:** SENA — Centro Agroturístico San Gil, Santander | **Ficha:** `3230935`  
+> **Línea Base Documental:** `SRS v2.2`
 
-- Node.js 20 o posterior y npm.
-- Desde la raíz del repositorio:
+---
 
-```powershell
-cd frontend
-npm ci
-npm run dev
+## 1. Problema que resuelve y Alcance Multisectorial
+
+El productor agropecuario tradicional suele llevar registros en papel o de forma aislada, lo que dificulta el cálculo real de costos por ciclo, expone los cultivos a incumplimientos sanitarios (cosechas antes de cumplir periodos de carencia) y retrasa la respuesta ante anomalías climáticas o de manejo.
+
+**SENAagro** transforma la operación del campo en gestión basada en datos con soporte nativo para tres líneas productivas estratégicas de Santander:
+
+| Sector Productivo | Línea Base | Enfoque Operativo y Agrotrónico |
+| :--- | :--- | :--- |
+| **Hortalizas** | Pimentón | Planificación de densidad de siembra, cálculo de Grados Día de Desarrollo (GDD) y automatización de riego por umbral de humedad volumétrica del suelo (`< 40%` apertura / `70%` cierre) con detección de fugas. |
+| **Hongos Comestibles** | Orellanas (*Pleurotus ostreatus*) | Trazabilidad de pasteurización de sustratos (`65 °C – 80 °C`), control microclimático en salas de fructificación (`18 °C – 24 °C`, `80% – 90% HR`) y prevención de choque térmico. |
+| **Apicultura** | *Apis mellifera* | Monitoreo acústico de colmenas (frecuencia en `Hz` e intensidad en `dB`), control térmico y geocercas GPS (*Geofencing* a `50 m`) para alertas tempranas de estrés, enjambrazón o robo. |
+
+---
+
+## 2. Reglas de Negocio Críticas y Cumplimiento Normativo (ICA / BPA)
+
+La lógica crítica del sistema no depende únicamente de validaciones visuales en el navegador; está blindada directamente en la base de datos mediante **Triggers PL/pgSQL** y **Row Level Security (RLS)**:
+
+1. **Bloqueo Duro por Periodo de Carencia (`RF-26`):** Al registrar una aplicación sanitaria, el sistema calcula `fecha_liberacion_carencia = fecha_aplicacion + periodo_carencia_dias`. Cualquier intento de registrar cosecha o despacho antes de esa fecha es rechazado a nivel de base de datos (`trg_bloquear_cosecha_en_carencia`).
+2. **Validación Obligatoria de EPP y Descuento de Stock (`RF-12`, `RF-28`):** Impide registrar aplicaciones agroquímicas si el operario asignado tiene su kit de Elementos de Protección Personal vencido y descuenta automáticamente el inventario en `catalogo_insumos` (`trg_validar_epp_antes_aplicacion`).
+3. **Libro Oficial ICA Inmutable con Cadena SHA-256 (`RNF-06`):** Cada evento sanitario y de trazabilidad queda registrado en `libro_oficial_ica` enlazando su `hash_actual` con el `hash_anterior` (`trg_hash_inmutable_ica`), garantizando auditoría verificable sin requerir cuentas externas para inspectores del ICA (`RF-32`).
+4. **Cálculo Automatizado del Margen de Contribución Neto (`RF-13`):** Consolida ingresos por ventas frente a costos de insumos, mano de obra y consumo hídrico/energético derivado de los actuadores IoT (`trg_calcular_costo_actuador`), ocultando toda información financiera a perfiles operativos.
+5. **Calendario Semafórico Reactivo (`RF-11`):** Codificación estricta en **Verde** (`#2E7D32` labores y siembras), **Amarillo** (`#F9A825` periodos de carencia activos) y **Rojo** (`#D32F2F` alertas críticas IoT o ventanas de cosecha).
+
+---
+
+## 3. Arquitectura Tecnológica y Modelo de Datos
+
+A partir de la revisión **v2.2**, la plataforma opera con arquitectura desacoplada **Frontend SPA/PWA + BaaS nativo** (eliminando servidores intermedios redundantes para reducir latencia en zonas rurales):
+
+- **Frontend:** Vue 3 (Composition API) + Quasar Framework + Pinia (`pinia-plugin-persistedstate` + cola de sincronización local `offlineSync.js` para operación *offline-first* en campo), empaquetado con Vite 6 y certificado con Vitest.
+- **Backend as a Service (BaaS) y Base de Datos:** PostgreSQL en **Supabase** en Tercera Forma Normal (3FN), conformado por **15 tablas físicas**, **1 vista relacional con `security_invoker = true`** (`vista_ciclos_predio`), **7 triggers PL/pgSQL** y políticas **RLS** en todas las tablas.
+- **Capa Agrotrónica (Edge / IoT):** Microcontroladores ESP32 comunicados vía API REST HTTPS con almacenamiento local en memoria flash ante cortes de conectividad (`RF-20`).
+
+### Matriz de Roles y Seguridad (`RBAC + RLS`)
+
+| Rol Técnico | Alcance Operativo y Restricciones RLS |
+| :--- | :--- |
+| **`admin_productor`** | Crea predios en Santander quedando vinculado automáticamente como titular (`propietario_id`), gestiona personal y relevos (`usuarios_predios.activo`) exclusivamente sobre sus predios, configura tarifas (`COP/m³`, `COP/kWh`), consulta márgenes financieros y emite reportes oficiales ICA. |
+| **`tecnico_agronomo`** | Parametriza catálogos, unidades productivas, ciclos fenológicos y labores técnicas en los predios asignados; prescribe aplicaciones sanitarias y gestiona calibraciones. **Sin acceso a márgenes financieros ni administración de cuentas.** |
+| **`operario_campo`** | Accede a **"Mi Jornada Operativa"**: visualiza exclusivamente sus labores asignadas (`labores_select_por_rol`), registra el cierre de tareas (`estado = 'concluida'`) y observaciones técnicas (blindado por `trg_labor_before_update` para no alterar costos, horas ni fechas). **Sin acceso a costos ni precios.** |
+
+---
+
+## 4. Estructura del Repositorio
+
+```text
+Proyecto-Agro-develop/
+├── docs/linea-base/                                # Documentación de grado y contratos SQL
+│   ├── 01_srs_maestro_senaagro_v2_1.md             # Especificación de Requerimientos (SRS v2.2)
+│   ├── 01_schema_tablas_v2_1.sql                   # DDL maestro de tablas base
+│   ├── 02_rls_y_seed_santander.sql                 # Políticas RLS iniciales y datos semilla Santander
+│   ├── 03_triggers_negocio_ica.sql                 # Triggers de Carencia, EPP, IoT y Hash SHA-256
+│   ├── 04_ajustes_rbac_predios_santander.sql       # RLS multi-admin, DANE Santander, relevos y vista
+│   ├── 04_manual_tecnico_despliegue.md             # Manual técnico, portabilidad y despliegue
+│   └── 05_manual_usuario_roles.md                  # Manual operativo por perfil de usuario
+└── frontend/                                       # Aplicación web Vue 3 + Quasar + Pinia
+    ├── src/
+    │   ├── components/                             # Componentes UI reutilizables (KPIs, badges, estados)
+    │   ├── composables/                            # Lógica reactiva compartida
+    │   ├── css/                                    # Variables Quasar y estilos institucionales
+    │   ├── features/                               # Módulos por dominio (auth, calendar, dashboard,
+    │   │                                           # finance, ica-book, iot, operator, records)
+    │   ├── layouts/                                # Layout principal y navegación por rol
+    │   ├── router/                                 # Rutas y guardias de autorización RBAC
+    │   ├── services/                               # Cliente Supabase, reglas ICA, clima y tests Vitest
+    │   └── stores/                                 # Estado global (auth.js, offlineSync.js)
+    ├── package.json
+    └── vite.config.js
 ```
 
-Vite muestra la dirección local al iniciar el servidor (por defecto, `http://localhost:5173`). Para verificar o previsualizar la compilación:
+---
 
-```powershell
-npm run build
-npm run preview
-```
+## 5. Guía de Instalación y Despliegue
 
-La aplicación usa Vue 3, Vite, Vue Router, Pinia y Quasar. El título de la pestaña puede configurarse mediante `VITE_APP_NAME`; la API usa `VITE_API_URL` y, si no se define, `/api/v1`. El login de las tres cuentas demo consulta el backend configurado. Las cuentas creadas por un Administrador se autentican localmente desde `localStorage`.
+### 5.1. Configuración de Base de Datos (Supabase)
+Para inicializar un entorno limpio en PostgreSQL / Supabase, ejecute los scripts de `docs/linea-base/` en el **SQL Editor** siguiendo este orden estricto:
 
-## Cuentas de demostración
+1. `01_schema_tablas_v2_1.sql` — Creación de tablas base y llaves foráneas.
+2. `02_rls_y_seed_santander.sql` — Habilitación de RLS y carga semilla inicial.
+3. `03_triggers_negocio_ica.sql` — Reglas transaccionales ICA, EPP y cadena SHA-256.
+4. `04_ajustes_rbac_predios_santander.sql` — Catálogo territorial DANE (Santander / San Gil), aislamiento multi-admin (`propietario_id`), relevos (`usuarios_predios`), cierre de labores por operario, vista `vista_ciclos_predio` y sincronización `auth.users` ↔ `perfiles_usuarios`.
 
-Contraseña compartida: `Agro2026!`
+### 5.2. Ejecución Local del Frontend
+**Requisitos:** Node.js `20+` y `npm`.
 
-| Rol | Usuario |
-|---|---|
-| Administrador | `admin@agrogestion.demo` |
-| Superadministrador | `superadmin@agrogestion.demo` |
-| Operario | `operario@agrogestion.demo` |
+1. Instalar dependencias:
+   ```bash
+   cd frontend
+   npm ci
+   ```
+2. Crear el archivo `frontend/.env` con las credenciales de su proyecto Supabase:
+   ```env
+   VITE_APP_NAME=SENAagro
+   VITE_SUPABASE_URL=[https://tu-proyecto.supabase.co](https://tu-proyecto.supabase.co)
+   VITE_SUPABASE_ANON_KEY=tu_llave_publica_anon
+   ```
+3. Ejecutar pruebas unitarias, servidor de desarrollo o compilación de producción:
+   ```bash
+   npm test          # Ejecuta la suite de pruebas en Vitest
+   npm run dev       # Inicia servidor local en http://localhost:5173
+   npm run build     # Genera paquete optimizado en frontend/dist
+   ```
 
-Son cuentas y credenciales ficticias para demostración; no se deben usar en producción. El Administrador puede crear usuarios locales con correo y contraseña propios; esas credenciales se guardan en texto plano en este navegador y se usan en el siguiente login. La cuenta debe estar activa. Esta autenticación local es solo una simulación y no es apropiada para producción.
+---
 
-## Funcionalidades disponibles
+## 6. Equipo Ejecutor
 
-- Interfaz con paleta `#123D29`, `#185B2B`, `#2E7D32`, `#66BB6A`, tipografía Source Sans 3 y el nuevo logo institucional transparente.
-- Inicio y cierre de sesión, rutas protegidas y permisos diferenciados: Superadministrador gestiona el sistema, usuarios y permisos; Administrador gestiona sus predios y cuentas locales asignadas, sin poder asignar Superadministrador; Operario registra y consulta información asignada.
-- Login con acceso institucional simplificado: se conserva la imagen de fondo y el logo, y se muestra el encabezado «Plataforma para la gestión de predios, cultivos y actividades del SENA.»; se retiraron los textos promocionales anteriores.
-- Administración local de usuarios para Administrador: nombre, correo único, rol, predio asignado, estado EPP, estado de cuenta y contraseña con opción de mostrar/ocultar. El estado EPP usa `Entregado` y `Pendiente`; no existían opciones previas en los datos.
-- Resumen con actividad, ciclos, lotes, cosechas, lecturas y notificaciones disponibles.
-- Administración de predios y lotes vinculados, con validación de formularios, selección de responsables y confirmación de eliminación.
-- Consulta y administración de cultivos, insumos, ciclos productivos, labores, semilleros y cosechas; los lotes se gestionan desde su predio.
-- Filtros por select; las vistas no incluyen búsqueda por texto ni contador de registros.
-- Cultivos e insumos muestran emojis de referencia seleccionables. Predios y lotes siempre usan ilustraciones placeholder; sus imágenes personalizadas previas se conservan en los datos, pero ya no se muestran.
-- Historial completo de notificaciones con etiquetas de archivado y acciones visibles para marcar como leída, archivar, desarchivar o eliminar. La eliminación se confirma en un diálogo; los cambios se guardan localmente.
-- Telemetría de demostración con filtros y fechas legibles. Las lecturas no provienen de sensores reales.
-- Cápsula del clima preparada con geolocalización del navegador, sin llamadas del frontend a Open-Meteo. El stub `src/services/weather.js` espera que el backend exponga temperatura, código de clima y nombre de zona; al integrar, reemplaza ahí el `null` por la llamada al servicio backend.
-- Gráfica de producción con ejes identificados y valores explicados por cosecha.
-- Persistencia de demostración mediante `localStorage`.
+- **Juan Camilo López Rúa**
+- **Johan Javier Galvis Buitrago**
+- **María Fernanda González**
+- **Andrea Carolina Silva Macías**
+- **Edward de Jesús Valderrama**
 
-Los lotes se consultan y administran desde su predio; no hay una vista global de lotes. La recuperación de contraseña fue eliminada. El clima no consulta servicios externos desde el frontend. Los permisos del cliente solo controlan la interfaz y no sustituyen autorización del lado del servidor.
-
-## Estructura del frontend
-
-- `src/features/auth`: inicio de sesión demo y autenticación local.
-- `src/features/dashboard`: resumen e indicadores.
-- `src/features/records`: configuración, formularios y vistas de registros agrícolas, notificaciones y usuarios.
-- `src/layouts`: navegación autenticada y panel de notificaciones.
-- `src/router`: navegación y guardas de rutas.
-- `src/components/BackButton.vue`: botón de retorno reutilizado en vistas con una vista padre.
-- `src/services/storage.js`: datos iniciales, lectura, persistencia local y operaciones de demostración.
-- `src/services/dates.js`: formato de fecha y hora para visualización.
-- `src/services/permissions.js`: reglas de visibilidad y escritura de la interfaz por rol.
-- `src/services/production.js`: conversión de producción a kilogramos para las unidades compatibles.
-- `src/services/weather.js`: punto de integración frontend del clima; actualmente devuelve `null`.
-- `src/stores/auth.js`: estado de sesión local.
-- `src/css`: estilos del sistema y variables de Quasar.
-
-## Persistencia y límites
-
-Los registros, usuarios locales, datos de imágenes previas y sesión se conservan en el almacenamiento local del navegador. Se pueden perder al limpiar los datos del sitio y no se sincronizan entre dispositivos. Las contraseñas de usuarios locales se guardan sin cifrado: no usar cuentas reales. Las lecturas de telemetría y avisos precargados son datos de demostración. El backend debe integrar Open-Meteo y exponer los datos esperados por `src/services/weather.js`; el frontend no contacta Open-Meteo. La recuperación de contraseña, los sensores reales, la sincronización y la autorización confiable requieren servicios externos.
-
-El alcance del frontend es demostrativo: las cuentas creadas por Administrador y los cambios de notificaciones se guardan localmente; la telemetría es simulada y no hay sincronización entre dispositivos. Este repositorio de frontend no incluye el backend ni su documentación; el backend se ejecuta y configura por separado.
+**SENA — Centro Agroturístico San Gil, Santander** | Programa ADSO — Ficha `3230935` (2026)

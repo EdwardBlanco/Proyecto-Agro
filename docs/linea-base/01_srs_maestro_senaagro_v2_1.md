@@ -1,4 +1,4 @@
-# ESPECIFICACIÓN DE REQUERIMIENTOS DE SOFTWARE (SRS) — LÍNEA BASE v2.1
+# ESPECIFICACIÓN DE REQUERIMIENTOS DE SOFTWARE (SRS) — LÍNEA BASE v2.2
 
 ## Plataforma Integral de Gestión Agropecuaria, Trazabilidad BPA y Agrotrónica (`SENAagro`)
 
@@ -11,8 +11,8 @@
 | **Programa y Ficha** | Tecnología en Análisis y Desarrollo de Software (ADSO) — Ficha `3230935` | 
 | **Equipo Ejecutor** | Juan Camilo López Rúa, Johan Javier Galvis Buitrago, María Fernanda González, Andrea Carolina Silva Macías, Edward de Jesús Valderrama | 
 | **Alcance Geográfico** | Predios piloto en **San Gil** y **Socorro**, escalable a productores agropecuarios del departamento de **Santander, Colombia** | 
-| **Versión del Documento** | **v2.1 (Línea Base Consolidada — Control de Cambios Fase 1 / Fase 2)** | 
-| **Fecha de Consolidación** | Noviembre de 2026 | 
+| **Versión del Documento** | **v2.2 (Línea Base Actualizada — Arquitectura Supabase Nativa, RLS Multi-Admin y Catálogo DANE)** | 
+| **Fecha de Consolidación** | Diciembre de 2026 | 
 
 #### Historial de Cambios de Línea Base
 
@@ -48,9 +48,9 @@ El sistema restringe el acceso y la visibilidad de módulos mediante una matriz 
 
 | Actor / Rol | Código Técnico | Alcance Operativo y Restricciones de Seguridad | 
 | ----- | ----- | ----- | 
-| **Administrador / Gerente Productor** | `admin_productor` | Control total de predios en Santander, configuración de tarifas (agua $\text{COP/m}^3$, energía $\text{COP/kWh}$), gestión de usuarios y EPP, visualización de márgenes financieros, control de actuadores IoT y emisión de Reportes Oficiales ICA. | 
+| **Administrador / Gerente Productor** | `admin_productor` | Creación de predios propios en Santander (`propietario_id`), control total y gestión de personal/relevos (`usuarios_predios`) exclusivamente sobre los predios de su titularidad, configuración de tarifas (agua $\text{COP/m}^3$, energía $\text{COP/kWh}$), gestión de usuarios y EPP, visualización de márgenes financieros, control de actuadores IoT y emisión de Reportes Oficiales ICA. | 
 | **Técnico Agrónomo / Especialista BPA** | `tecnico_agronomo` | Parametrización de catálogos técnicos, etapas fenológicas y umbrales IoT; prescripción de insumos ICA, gestión de análisis de agua, calibración de equipos y emisión de Reportes Técnicos ICA. **Sin acceso a márgenes financieros ni administración de cuentas.** | 
-| **Operario de Campo** | `operario_campo` | Vista simplificada enfocada en **"Mi Jornada Operativa"**: consulta de tareas asignadas en el calendario semafórico, registro de labores culturales, registro de aplicaciones prescritas (bloqueado si su EPP está vencido), disposición triple lavado y pesaje físico de cosecha ($\text{kg}$). **Sin acceso a costos, precios de venta ni configuraciones.** | 
+| **Operario de Campo** | `operario_campo` | Vista simplificada enfocada en **"Mi Jornada Operativa"**: consulta exclusiva de sus labores asignadas en los predios vinculados (`labores_select_por_rol`), actualización de estado a `concluida` y registro de observaciones (sin alterar costos, horas ni fechas), registro de aplicaciones prescritas (bloqueado si su EPP está vencido), disposición triple lavado y pesaje físico de cosecha ($\text{kg}$). **Sin acceso a costos, precios de venta ni configuraciones.** | 
 | **Nodos IoT / Telemetría Agrotrónica** | `nodo_iot_system` | Actor secundario automatizado (microcontroladores ESP32). Envía lecturas periódicas de sensores, ejecuta reglas de actuación autónoma local ante cortes de red y sincroniza eventos de consumo hídrico/energético. | 
 
 ## 3. REGLAS DE NEGOCIO DEL CORE DEL SOFTWARE
@@ -105,6 +105,35 @@ El sistema restringe el acceso y la visibilidad de módulos mediante una matriz 
 
 * **Capa Agrotrónica (Edge / IoT):** Microcontroladores **ESP32** conectados a sensores de humedad capacitiva de suelo (Pimentón), temperatura y humedad relativa (Orellanas) y captura acústica en Hz + GPS (Apicultura), comunicados mediante API REST HTTPS con cola de almacenamiento local en memoria flash.
 
+### 4.2. Modelo de Datos Relacional, Políticas RLS y Triggers Implementados
+
+La base de datos productiva en **PostgreSQL / Supabase** (`01_schema_tablas_v2_1.sql` y `04_ajustes_rbac_predios_santander.sql`) está conformada por **15 tablas físicas** con Row Level Security (`RLS`) habilitado en todas ellas, **1 vista con seguridad invoker** y **7 triggers PL/pgSQL**:
+
+| Entidad / Objeto SQL | Tipo | Propósito y Restricciones Clave |
+| ----- | ----- | ----- |
+| `public.predios` | Tabla | Fincas en Santander con `propietario_id` (FK a `perfiles_usuarios`), `municipio`, `departamento`, `altitud_msnm`, `area_total_ha`, tarifas (`tarifa_kwh_cop`, `tarifa_m3_agua_cop`) y `activo`. |
+| `public.perfiles_usuarios` | Tabla | Perfiles operativos vinculados a `auth.users` (`auth_user_id`), `rol` (`admin_productor`, `tecnico_agronomo`, `operario_campo`), `fecha_vencimiento_epp` y `activo`. |
+| `public.usuarios_predios` | Tabla | Relación N:M de asignación y relevos entre `perfiles_usuarios` y `predios` con índice único `(usuario_id, predio_id)` y flag `activo`. |
+| `public.departamentos` | Tabla | Catálogo territorial oficial con `codigo_dane` (inicia con `68` — Santander). Lectura habilitada para usuarios autenticados. |
+| `public.municipios` | Tabla | Catálogo municipal DANE vinculado a `departamentos` (12 municipios semilla de Santander: San Gil `68679`, Socorro `68755`, Barichara, Curití, etc.). |
+| `public.unidades_productivas` | Tabla | Subdivisiones por predio (`codigo`, `nombre`, `sector`, `capacidad_valor`, `unidad_medida`, `estado`). |
+| `public.catalogo_insumos` | Tabla | Maestro cerrado de agroquímicos y sustratos con `registro_ica` único, `ingrediente_activo`, `periodo_carencia_dias`, `stock_actual`, `fecha_vencimiento` y costos. |
+| `public.catalogo_labores` | Tabla | Maestro cerrado de labores culturales por sector (`sector_aplicable`, `requiere_epp`, `epp_requerido`, `costo_jornal_referencia_cop`). |
+| `public.ciclos_productivos` | Tabla | Ciclos por unidad productiva (`codigo_ciclo`, `especie_variedad`, `fecha_inicio`, `fecha_cosecha_estimada`, `gdd_objetivo`, `meta_produccion_kg`, `estado`). |
+| `public.labores_culturales` | Tabla | Tareas ejecutadas/asignadas por ciclo con `estado` (`pendiente`, `en_progreso`, `concluida`), `concluida_en`, `asignado_por`, `horas_trabajadas` y `costo_mano_obra_cop`. |
+| `public.aplicaciones_sanitarias` | Tabla | Registro fitosanitario vinculado a `catalogo_insumos` con cálculo de `fecha_liberacion_carencia`, `dosis_aplicada` y `costo_insumo_cop`. |
+| `public.cosechas_ventas` | Tabla | Recolección y comercialización por ciclo (`fecha_cosecha`, `cantidad_kg`, `calidad`, `precio_venta_kg_cop`) sujeta a bloqueo por carencia. |
+| `public.telemetria_lecturas` | Tabla | Series temporales de sensores IoT por unidad/ciclo (`tipo_sensor`, `valor`, `unidad`, `alerta_disparada`, `registrado_en`). |
+| `public.actuadores_eventos` | Tabla | Eventos de actuación automática/manual (`tipo_actuador`, `duracion_minutos`, `consumo_litros`, `consumo_kwh`, `costo_operativo_cop`). |
+| `public.libro_oficial_ica` | Tabla | Bitácora auditable encadenada criptográficamente (`payload_json`, `hash_anterior`, `hash_actual` único) por predio y ciclo. |
+| `public.vista_ciclos_predio` | Vista | Vista relacional `ciclos_productivos → unidades_productivas → predios` configurada con `WITH (security_invoker = true)` para heredar RLS. |
+
+#### Triggers PL/pgSQL y Políticas RLS Activos
+
+- **Gobernanza de Predios y Auth:** `trg_predio_before_insert` (asigna `propietario_id` al admin creador), `trg_predio_after_insert` (vincula al creador en `usuarios_predios`) y `trg_auth_user_vincula_perfil` (enlaza automáticamente `auth.users` con `perfiles_usuarios` por correo electrónico).
+- **Integridad Operativa y Normativa ICA:** `trg_labor_before_update` (restringe ediciones del `operario_campo` a `estado = 'concluida'` y `observaciones`), `trg_validar_epp_antes_aplicacion`, `trg_bloquear_cosecha_en_carencia`, `trg_calcular_costo_actuador` y `trg_hash_inmutable_ica`.
+- **Aislamiento RLS por Predio y Rol:** Uso de funciones `SECURITY DEFINER` (`user_has_predio()`, `get_current_perfil_id()`, `get_user_role()`) para garantizar que cada usuario opere únicamente sobre los predios donde tiene asignación activa (`usuarios_predios.activo = true`), protegiendo la titularidad multi-admin (`predios_update_dueno`, `predios_delete_dueno`, `usuarios_predios_manage_admin_dueno`).
+
 ## 5. REQUERIMIENTOS FUNCIONALES CONSOLIDADOS (35 RF)
 
 ### Bloque 1: Seguridad, Gobernanza y Catálogos Maestros
@@ -117,7 +146,7 @@ El sistema restringe el acceso y la visibilidad de módulos mediante una matriz 
 
 * **Entradas:** Nombre completo, correo electrónico, teléfono, contraseña temporal, rol asignado (lista cerrada), estado.
 
-* **Proceso:** 1. El administrador accede al módulo de usuarios. 2. Completa los datos y selecciona uno de los 3 roles permitidos. 3. El sistema valida unicidad de correo, encripta credenciales y aplica políticas RLS correspondientes.
+* **Proceso:** 1. El administrador accede al módulo de usuarios. 2. Completa los datos y selecciona uno de los 3 roles permitidos. 3. El sistema valida unicidad de correo, vincula automáticamente `auth.users` mediante `trg_auth_user_vincula_perfil` y aplica políticas RLS correspondientes.
 
 * **Salida:** Cuenta creada/actualizada, registro en bitácora de auditoría y sesión autenticada con token JWT.
 
@@ -129,7 +158,7 @@ El sistema restringe el acceso y la visibilidad de módulos mediante una matriz 
 
 * **Entradas:** `id_usuario`, `id_predio`.
 
-* **Proceso:** 1. Seleccionar usuario y predios asignados. 2. Validar existencia referencial. 3. Persistir relación en `usuario_predio`.
+* **Proceso:** 1. Seleccionar usuario y predios asignados. 2. Validar existencia referencial. 3. Persistir relación en `usuarios_predios`.
 
 * **Salida:** Filtro automático de predios disponibles por usuario al iniciar sesión.
 
@@ -139,7 +168,7 @@ El sistema restringe el acceso y la visibilidad de módulos mediante una matriz 
 
 * **Descripción:** Proveer catálogos técnicos precargados mediante menús desplegables cerrados (especies, variedades, etapas fenológicas, insumos con Registro ICA, tipos de labor y calidades) para eliminar errores de digitación y garantizar consistencia normativa.
 
-* **Entradas:** Selección desde tablas maestras (`especies_variedades`, `etapas_fenologicas`, `insumos_maestro`).
+* **Entradas:** Selección desde tablas maestras (`departamentos`, `municipios`, `catalogo_insumos`, `catalogo_labores`).
 
 * **Proceso:** 1. Cargar catálogos activos al inicializar formularios. 2. Bloquear entrada de texto libre en campos paramétricos. 3. Validar integridad referencial antes de guardar.
 
@@ -225,7 +254,7 @@ El sistema restringe el acceso y la visibilidad de módulos mediante una matriz 
 
 * **Descripción:** Renderizar una agenda visual dinámica codificada estrictamente por colores: **Verde** (siembras y labores culturales), **Amarillo** (periodos de carencia activos) y **Rojo** (alertas IoT críticas o cosechas inminentes).
 
-* **Entradas:** Eventos de `labores_culturales`, rangos de `fecha_fin_carencia`, alertas de `lecturas_telemetria` y fechas de cosecha.
+* **Entradas:** Eventos de `labores_culturales`, rangos de `fecha_liberacion_carencia`, alertas de `telemetria_lecturas` y fechas de cosecha.
 
 * **Proceso:** 1. Consolidar eventos del predio activo. 2. Aplicar reglas de prioridad semafórica. 3. Renderizar vista mensual/semanal reactiva.
 
@@ -239,7 +268,7 @@ El sistema restringe el acceso y la visibilidad de módulos mediante una matriz 
 
 * **Entradas:** `id_ciclo`, `id_insumo`, `id_operario`, `id_calibracion`, fecha aplicación, dosis, blanco biológico.
 
-* **Proceso:** 1. Validar EPP vigente del operario y stock disponible. 2. Calcular `fecha_fin_carencia`. 3. Grabar en `aplicaciones_agroquimicas` y generar registro encadenado SHA-256 en `libro_oficial_ica`.
+* **Proceso:** 1. Validar EPP vigente del operario y stock disponible. 2. Calcular `fecha_liberacion_carencia`. 3. Grabar en `aplicaciones_sanitarias` y generar registro encadenado SHA-256 en `libro_oficial_ica`.
 
 * **Salida:** Registro sanitario oficial inmutable y actualización del estado de la unidad a `en_carencia`.
 
@@ -321,7 +350,7 @@ El sistema restringe el acceso y la visibilidad de módulos mediante una matriz 
 
 * **Descripción:** Verificar automáticamente antes de cualquier registro de cosecha, venta o despacho que hayan transcurrido los días completos de carencia de todos los agroquímicos aplicados en el ciclo.
 
-* **Entradas:** `id_ciclo`, `fecha_cosecha`, historial de `aplicaciones_agroquimicas`.
+* **Entradas:** `id_ciclo`, `fecha_cosecha`, historial de `aplicaciones_sanitarias`.
 
 * **Proceso:** 1. Consultar $\max(\text{fecha\_fin\_carencia})$ del ciclo. 2. Si $\text{fecha\_cosecha} \le \text{fecha\_fin\_carencia}$, ejecutar excepción de bloqueo en base de datos e interfaz.
 
@@ -505,7 +534,7 @@ El sistema restringe el acceso y la visibilidad de módulos mediante una matriz 
 
 * **Descripción:** Consolidar en tiempo real los ingresos por ventas de cosecha menos la sumatoria de costos directos (insumos aplicados, mano de obra de labores y consumo hídrico/energético derivado de actuaciones IoT).
 
-* **Entradas:** Ingresos de `cosechas_ventas`, costos de `aplicaciones_agroquimicas`, `labores_culturales` y `eventos_actuacion`.
+* **Entradas:** Ingresos de `cosechas_ventas`, costos de `aplicaciones_sanitarias`, `labores_culturales` y `eventos_actuacion`.
 
 * **Proceso:** 1. Ejecutar vista analítica `vw_rentabilidad_ciclos`. 2. Calcular margen neto en $\text{COP}$ y porcentaje de rentabilidad por ciclo y sector.
 
