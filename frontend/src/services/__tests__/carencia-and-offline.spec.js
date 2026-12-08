@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { initializeStorage, saveRecord } from '@/services/storage'
 import { getActiveCarenciaForCycle } from '@/services/carencia'
 import { useOfflineSyncStore } from '@/stores/offlineSync'
-import { computeSha256Hex, fetchIcaBookData } from '@/services/api'
+import { computeSha256Hex, fetchIcaBookData } from '@/services/icaBook.service'
 import { buildCalendarEvents } from '@/features/calendar/calendarEvents'
 
 describe('RF-26 Carencia ICA, RNF-05 OfflineSync, RNF-06 ICA SHA-256 y Calendario Semafórico', () => {

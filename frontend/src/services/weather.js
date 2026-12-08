@@ -1,4 +1,4 @@
-import { apiGet } from '@/services/api'
+import { supabase } from '@/services/supabase'
 
 const DEFAULT_COORDS = {
   lat: 6.555,
@@ -20,25 +20,13 @@ const weatherConditions = new Map([
   [51, { description: 'Llovizna ligera', icon: 'water_drop' }],
   [53, { description: 'Llovizna', icon: 'water_drop' }],
   [55, { description: 'Llovizna intensa', icon: 'water_drop' }],
-  [56, { description: 'Llovizna helada ligera', icon: 'ac_unit' }],
-  [57, { description: 'Llovizna helada intensa', icon: 'ac_unit' }],
   [61, { description: 'Lluvia ligera', icon: 'water_drop' }],
   [63, { description: 'Lluvia', icon: 'water_drop' }],
   [65, { description: 'Lluvia intensa', icon: 'water_drop' }],
-  [66, { description: 'Lluvia helada ligera', icon: 'ac_unit' }],
-  [67, { description: 'Lluvia helada intensa', icon: 'ac_unit' }],
-  [71, { description: 'Nieve ligera', icon: 'ac_unit' }],
-  [73, { description: 'Nieve', icon: 'ac_unit' }],
-  [75, { description: 'Nieve intensa', icon: 'ac_unit' }],
-  [77, { description: 'Granos de nieve', icon: 'ac_unit' }],
   [80, { description: 'Chubascos ligeros', icon: 'water_drop' }],
   [81, { description: 'Chubascos', icon: 'water_drop' }],
   [82, { description: 'Chubascos intensos', icon: 'water_drop' }],
-  [85, { description: 'Chubascos de nieve ligeros', icon: 'ac_unit' }],
-  [86, { description: 'Chubascos de nieve intensos', icon: 'ac_unit' }],
-  [95, { description: 'Tormenta', icon: 'flash_on' }],
-  [96, { description: 'Tormenta con granizo ligero', icon: 'flash_on' }],
-  [99, { description: 'Tormenta con granizo intenso', icon: 'flash_on' }]
+  [95, { description: 'Tormenta', icon: 'flash_on' }]
 ])
 
 function normalizeCoordinates(location) {
@@ -58,6 +46,32 @@ export function getWeatherCondition(weatherCode) {
   return weatherConditions.get(weatherCode) ?? { description: 'Condiciones actuales', icon: 'cloud' }
 }
 
+async function fetchIotAmbientWeather(zoneName) {
+  if (!supabase || import.meta.env?.MODE === 'test') return null
+  try {
+    const { data, error } = await supabase
+      .from('telemetria_lecturas')
+      .select('tipo_sensor, valor, registrado_en')
+      .in('tipo_sensor', ['temperatura', 'temperatura_ambiente', 'luminosidad'])
+      .order('registrado_en', { ascending: false })
+      .limit(5)
+
+    if (error || !Array.isArray(data) || data.length === 0) return null
+    const tempRow = data.find((r) => r.tipo_sensor === 'temperatura' || r.tipo_sensor === 'temperatura_ambiente')
+    if (!tempRow || !Number.isFinite(Number(tempRow.valor))) return null
+
+    const lumRow = data.find((r) => r.tipo_sensor === 'luminosidad')
+    const weatherCode = lumRow && Number(lumRow.valor) < 250 ? 3 : 1
+    return {
+      temperature: Number(Number(tempRow.valor).toFixed(1)),
+      weatherCode,
+      zoneName: `${zoneName} (Nodo IoT)`
+    }
+  } catch {
+    return null
+  }
+}
+
 export async function getCurrentWeather(location = {}) {
   const coordinates = normalizeCoordinates(location)
   const cacheKey = coordinates
@@ -75,10 +89,17 @@ export async function getCurrentWeather(location = {}) {
 
   try {
     if (shouldUseLegacyWeatherApi) {
-      const payload = await apiGet(WEATHER_ENDPOINT, {
-        ...(coordinates ? { params: coordinates } : {}),
+      const url = new URL(WEATHER_ENDPOINT, 'http://localhost')
+      if (coordinates) {
+        url.searchParams.set('lat', String(coordinates.lat))
+        url.searchParams.set('lon', String(coordinates.lon))
+      }
+      const res = await fetch(WEATHER_ENDPOINT.startsWith('http') ? url.toString() : `${WEATHER_ENDPOINT}${url.search}`, {
         signal: controller.signal
       })
+      if (!res.ok) return null
+      const raw = await res.json()
+      const payload = raw?.data && raw?.status === 'success' ? raw.data : raw
       const weather = normalizeWeather(payload)
       if (!weather) return null
 
@@ -90,6 +111,13 @@ export async function getCurrentWeather(location = {}) {
     const lat = coordinates ? coordinates.lat : DEFAULT_COORDS.lat
     const lon = coordinates ? coordinates.lon : DEFAULT_COORDS.lon
     const zoneName = location?.zoneName || (coordinates ? 'Ubicación actual del predio' : DEFAULT_COORDS.zoneName)
+
+    const iotWeather = await fetchIotAmbientWeather(zoneName)
+    if (iotWeather) {
+      weatherCache.set(cacheKey, { data: iotWeather, expiresAt: Date.now() + CACHE_DURATION })
+      if (weatherCache.size > 10) weatherCache.delete(weatherCache.keys().next().value)
+      return { ...iotWeather }
+    }
 
     try {
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code&timezone=auto`

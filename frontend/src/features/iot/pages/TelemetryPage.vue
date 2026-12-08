@@ -154,7 +154,7 @@ import { ref, onMounted, watch } from 'vue';
 import { useOptionFilter } from '@/composables/useOptionFilter'
 import KpiCard from '@/components/KpiCard.vue';
 import StatusBadge from '@/components/StatusBadge.vue';
-import { fetchTelemetryData } from '@/services/api';
+import { fetchTelemetryData } from '@/services/telemetry.service';
 
 const unidadesProductivas = ref([
   { label: 'El Robledal · San Gil', value: 1 },
