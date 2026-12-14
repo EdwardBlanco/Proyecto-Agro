@@ -10,6 +10,8 @@ import healthRoutes from './routes/health.routes.js';
 import authRoutes from './routes/auth.routes.js';
 import usersRoutes from './routes/users.routes.js';
 import farmsRoutes from './routes/farms.routes.js';
+import unitsRoutes from './routes/units.routes.js';
+import alertsRoutes from './routes/alerts.routes.js';
 import dashboardRoutes from './routes/dashboard.routes.js';
 
 const app = express();
@@ -45,6 +47,8 @@ app.use('/api/v1/health', healthRoutes);
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/usuarios', usersRoutes);
 app.use('/api/v1/predios', farmsRoutes);
+app.use('/api/v1/unidades', unitsRoutes);
+app.use('/api/v1/alertas', alertsRoutes);
 app.use('/api/v1/dashboard', dashboardRoutes);
 
 // Manejo 404 uniforme
