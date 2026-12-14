@@ -64,6 +64,8 @@ async function runSeeds() {
         ON CONFLICT (correo) DO UPDATE
         SET nombre_completo = EXCLUDED.nombre_completo,
             rol = EXCLUDED.rol,
+            telefono = EXCLUDED.telefono,
+            fecha_vencimiento_epp = CURRENT_DATE + INTERVAL '180 days',
             activo = TRUE,
             actualizado_en = NOW()
         RETURNING id;
@@ -75,17 +77,21 @@ async function runSeeds() {
 
     // 3. Dos predios ficticios en Santander (SI en m²)
     const adminId = userIds.admin_productor;
-    const municipioSanGil = await client.query(
-      `SELECT id, departamento_id FROM municipios WHERE codigo_dane = '68679' LIMIT 1`
+    const munRes = await client.query(
+      `SELECT id, codigo_dane, departamento_id FROM municipios WHERE codigo_dane = ANY($1::text[])`,
+      [['68679', '68755']]
     );
-    const sanGilId = municipioSanGil.rows[0]?.id ?? null;
-    const santanderId = municipioSanGil.rows[0]?.departamento_id ?? null;
+    const munByDane = new Map(munRes.rows.map((r) => [r.codigo_dane, r]));
+    const sanGil = munByDane.get('68679');
+    const socorro = munByDane.get('68755');
+    const santanderId = sanGil?.departamento_id ?? socorro?.departamento_id ?? null;
 
     const demoFarms = [
       {
         codigo_ica: 'ICA-68679-DEMO-01',
         nombre: 'Finca El Mirador Demo',
         municipio: 'San Gil',
+        municipio_id: sanGil?.id ?? null,
         area_total_m2: 45000,
         latitud: 6.555,
         longitud: -73.133,
@@ -95,6 +101,7 @@ async function runSeeds() {
         codigo_ica: 'ICA-68755-DEMO-02',
         nombre: 'Granja La Pradera Demo',
         municipio: 'Socorro',
+        municipio_id: socorro?.id ?? null,
         area_total_m2: 32000,
         latitud: 6.468,
         longitud: -73.26,
@@ -111,6 +118,18 @@ async function runSeeds() {
       let farmId;
       if (existing.rowCount > 0) {
         farmId = existing.rows[0].id;
+        await client.query(
+          `
+          UPDATE predios
+          SET departamento_id = $1,
+              municipio_id = $2,
+              municipio = $3,
+              ubicacion = $4,
+              actualizado_en = NOW()
+          WHERE id = $5
+          `,
+          [santanderId, farm.municipio_id, farm.municipio, `${farm.municipio}, Santander`, farmId]
+        );
       } else {
         const inserted = await client.query(
           `
@@ -126,7 +145,7 @@ async function runSeeds() {
             farm.codigo_ica,
             farm.nombre,
             santanderId,
-            sanGilId,
+            farm.municipio_id,
             farm.municipio,
             `${farm.municipio}, Santander`,
             farm.altitud_msnm,
@@ -161,15 +180,71 @@ async function runSeeds() {
       { predio_id: farmIds[1], codigo: 'U-PERE-01', nombre: 'Lote Café Variedad Colombia', tipo_explotacion: 'perennes', area_m2: 15000 }
     ];
 
+    const unitIds = {};
     for (const unit of demoUnits) {
-      await client.query(
+      const upRes = await client.query(
         `
         INSERT INTO unidades_productivas (predio_id, codigo, nombre, tipo_explotacion, area_m2, unidad_medida, estado)
         VALUES ($1, $2, $3, $4, $5, 'm2', 'activa')
-        ON CONFLICT (predio_id, codigo) DO NOTHING;
+        ON CONFLICT (predio_id, codigo) DO UPDATE
+        SET nombre = EXCLUDED.nombre
+        RETURNING id;
         `,
         [unit.predio_id, unit.codigo, unit.nombre, unit.tipo_explotacion, unit.area_m2]
       );
+      unitIds[unit.codigo] = upRes.rows[0].id;
+    }
+
+    // 5. Dos alertas semilla idempotentes para probar /notifications
+    const demoAlerts = [
+      {
+        predio_id: farmIds[0],
+        unidad_id: unitIds['U-HORT-01'] ?? null,
+        tipo: 'EPP_VENCIMIENTO',
+        severidad: 'advertencia',
+        titulo: 'Revisión preventiva de EPP en Finca El Mirador Demo',
+        mensaje: 'Recordatorio inicial: validar vigencia de elementos de protección personal del equipo operativo.',
+        origen_tabla: 'seeds',
+        origen_id: 'SEED-ALERT-01'
+      },
+      {
+        predio_id: farmIds[1],
+        unidad_id: unitIds['U-APIC-01'] ?? null,
+        tipo: 'MONITOREO_INICIAL',
+        severidad: 'info',
+        titulo: 'Unidades productivas demo habilitadas en Granja La Pradera Demo',
+        mensaje: 'Catálogo territorial, predios y unidades base cargados correctamente para pruebas en dev.',
+        origen_tabla: 'seeds',
+        origen_id: 'SEED-ALERT-02'
+      }
+    ];
+
+    for (const alerta of demoAlerts) {
+      const existingAlert = await client.query(
+        `SELECT id FROM alertas WHERE origen_tabla = $1 AND origen_id = $2 LIMIT 1`,
+        [alerta.origen_tabla, alerta.origen_id]
+      );
+
+      if (existingAlert.rowCount === 0) {
+        await client.query(
+          `
+          INSERT INTO alertas (
+            predio_id, unidad_id, tipo, severidad, titulo, mensaje, origen_tabla, origen_id
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          `,
+          [
+            alerta.predio_id,
+            alerta.unidad_id,
+            alerta.tipo,
+            alerta.severidad,
+            alerta.titulo,
+            alerta.mensaje,
+            alerta.origen_tabla,
+            alerta.origen_id
+          ]
+        );
+      }
     }
 
     await client.query('COMMIT');
