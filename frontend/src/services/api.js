@@ -1,15 +1,16 @@
 /**
- * Cliente HTTP centralizado sobre fetch para comunicarse con la API REST (/api/v1).
- * Administra la URL base, la gestión del token JWT en almacenamiento del navegador,
- * la serialización JSON/FormData y el desempaquetado uniforme de respuestas y errores.
+ * Cliente HTTP centralizado sobre fetch para comunicarse con SENAagro Backend API (/api/v1).
+ * Arquitectura Opción A (0 % vendor lock-in): sin SDK propietario de BD en el navegador.
+ * Soporta sobre uniforme { ok, data/error }, timeout 15 s y refresco automático de sesión ante 401.
  */
 export const API_BASE_URL = (import.meta.env?.VITE_API_URL || '/api/v1').replace(/\/+$/, '')
 export const TOKEN_KEY = 'agrogestion.token.v1'
+export const REFRESH_TOKEN_KEY = 'agrogestion.refreshToken.v1'
 const SESSION_KEY = 'agrogestion.session.v1'
+const DEFAULT_TIMEOUT_MS = 15000
 
-/**
- * Obtiene el token JWT vigente desde localStorage o sessionStorage (con respaldo en la sesión serializada).
- */
+let refreshInFlight = null
+
 export function getAuthToken() {
   try {
     const directToken = localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY)
@@ -28,9 +29,6 @@ export function getAuthToken() {
   return null
 }
 
-/**
- * Persiste el token JWT en localStorage (recordar sesión) o sessionStorage.
- */
 export function setAuthToken(token, remember = true) {
   try {
     if (!token) {
@@ -49,9 +47,6 @@ export function setAuthToken(token, remember = true) {
   }
 }
 
-/**
- * Elimina el token JWT tanto de localStorage como de sessionStorage.
- */
 export function clearAuthToken() {
   try {
     localStorage.removeItem(TOKEN_KEY)
@@ -61,9 +56,41 @@ export function clearAuthToken() {
   }
 }
 
-/**
- * Construye la URL final concatenando API_BASE_URL (si la ruta es relativa) y query params válidos.
- */
+export function getRefreshToken() {
+  try {
+    return localStorage.getItem(REFRESH_TOKEN_KEY) || sessionStorage.getItem(REFRESH_TOKEN_KEY) || null
+  } catch {
+    return null
+  }
+}
+
+export function setRefreshToken(token, remember = true) {
+  try {
+    if (!token) {
+      clearRefreshToken()
+      return
+    }
+    if (remember) {
+      localStorage.setItem(REFRESH_TOKEN_KEY, token)
+      sessionStorage.removeItem(REFRESH_TOKEN_KEY)
+    } else {
+      sessionStorage.setItem(REFRESH_TOKEN_KEY, token)
+      localStorage.removeItem(REFRESH_TOKEN_KEY)
+    }
+  } catch {
+    // Ignorar errores de almacenamiento
+  }
+}
+
+export function clearRefreshToken() {
+  try {
+    localStorage.removeItem(REFRESH_TOKEN_KEY)
+    sessionStorage.removeItem(REFRESH_TOKEN_KEY)
+  } catch {
+    // Ignorar errores de almacenamiento
+  }
+}
+
 function buildUrl(endpoint, params) {
   const isAbsolute = /^https?:\/\//i.test(endpoint)
   const normalizedEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`
@@ -85,10 +112,59 @@ function buildUrl(endpoint, params) {
   return `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}${queryString}`
 }
 
-/**
- * Ejecuta una petición HTTP con inyección automática de Bearer token, parseo de respuesta
- * y normalización de errores del backend (campos message, msg o errores[]).
- */
+async function parseJsonSafe(response) {
+  if (response.status === 204) return null
+  const contentType = response.headers?.get?.('content-type') || ''
+  try {
+    if (contentType.includes('application/json') || typeof response.json === 'function') {
+      return await response.json()
+    }
+    if (typeof response.text === 'function') {
+      const text = await response.text()
+      return text ? JSON.parse(text) : null
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+async function tryRefreshAccessToken() {
+  const refreshToken = getRefreshToken()
+  if (!refreshToken) return null
+
+  if (!refreshInFlight) {
+    const remember = Boolean(localStorage.getItem(REFRESH_TOKEN_KEY))
+    refreshInFlight = fetch(buildUrl('/auth/refresh'), {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ refresh_token: refreshToken })
+    })
+      .then(async (res) => {
+        if (!res.ok) return null
+        const payload = await parseJsonSafe(res)
+        const data = payload?.ok === true ? payload.data : payload?.data ?? payload
+        if (data?.access_token) {
+          setAuthToken(data.access_token, remember)
+          if (data.refresh_token) {
+            setRefreshToken(data.refresh_token, remember)
+          }
+          return data.access_token
+        }
+        return null
+      })
+      .catch(() => null)
+      .finally(() => {
+        refreshInFlight = null
+      })
+  }
+
+  return refreshInFlight
+}
+
 export async function apiRequest(endpoint, options = {}) {
   const {
     method = 'GET',
@@ -96,6 +172,9 @@ export async function apiRequest(endpoint, options = {}) {
     headers: customHeaders = {},
     params,
     token: explicitToken,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    skipAuthRefresh = false,
+    signal: externalSignal,
     ...restOptions
   } = options
 
@@ -114,9 +193,17 @@ export async function apiRequest(endpoint, options = {}) {
     headers.Authorization = `Bearer ${authToken}`
   }
 
+  let controller = null
+  let timeoutId = null
+  if (!externalSignal && typeof AbortController !== 'undefined' && timeoutMs > 0) {
+    controller = new AbortController()
+    timeoutId = setTimeout(() => controller.abort(), timeoutMs)
+  }
+
   const fetchOptions = {
     method,
     headers,
+    ...(externalSignal ? { signal: externalSignal } : controller ? { signal: controller.signal } : {}),
     ...restOptions
   }
 
@@ -124,27 +211,33 @@ export async function apiRequest(endpoint, options = {}) {
     fetchOptions.body = isFormData || typeof body === 'string' ? body : JSON.stringify(body)
   }
 
-  const response = await fetch(url, fetchOptions)
+  let response
+  try {
+    response = await fetch(url, fetchOptions)
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId)
+  }
 
-  let payload = null
-  const contentType = response.headers?.get?.('content-type') || ''
-  if (response.status !== 204) {
-    try {
-      if (contentType.includes('application/json') || typeof response.json === 'function') {
-        payload = await response.json()
-      } else if (typeof response.text === 'function') {
-        const text = await response.text()
-        payload = text ? JSON.parse(text) : null
-      }
-    } catch {
-      payload = null
+  const isAuthEndpoint = /\/auth\/(login|refresh|logout)/i.test(String(endpoint))
+  if (response.status === 401 && !skipAuthRefresh && !isAuthEndpoint && explicitToken === undefined) {
+    const refreshedToken = await tryRefreshAccessToken()
+    if (refreshedToken) {
+      return apiRequest(endpoint, {
+        ...options,
+        token: refreshedToken,
+        skipAuthRefresh: true
+      })
     }
   }
 
-  if (!response.ok) {
-    const details = payload?.details || payload?.errores || null
+  const payload = await parseJsonSafe(response)
+
+  if (!response.ok || payload?.ok === false) {
+    const errObj = payload?.error && typeof payload.error === 'object' ? payload.error : null
+    const details = errObj?.details ?? payload?.details ?? payload?.errores ?? null
     const firstDetailMsg = Array.isArray(details) && details[0]?.mensaje ? details[0].mensaje : null
     const errorMessage =
+      errObj?.message ||
       payload?.message ||
       payload?.msg ||
       firstDetailMsg ||
@@ -152,13 +245,19 @@ export async function apiRequest(endpoint, options = {}) {
 
     const error = new Error(errorMessage)
     error.status = response.status
+    error.code = errObj?.code || null
     error.details = details
     error.payload = payload
     throw error
   }
 
-  if (payload && typeof payload === 'object' && payload.status === 'success' && 'data' in payload) {
-    return payload.data
+  if (payload && typeof payload === 'object') {
+    if (payload.ok === true && 'data' in payload) {
+      return payload.data
+    }
+    if (payload.status === 'success' && 'data' in payload) {
+      return payload.data
+    }
   }
 
   return payload
@@ -184,20 +283,8 @@ export function checkApiHealth(options = {}) {
   return apiGet('/health', options)
 }
 
-import { createClient } from '@supabase/supabase-js'
-
-// Configuración de Supabase (resiliente si no existen variables en entorno de prueba/offline)
-const supabaseUrl = String(import.meta.env?.VITE_SUPABASE_URL ?? '').trim()
-const supabaseAnonKey = String(import.meta.env?.VITE_SUPABASE_ANON_KEY ?? '').trim()
-
-const supabase = supabaseUrl && supabaseAnonKey
-  ? createClient(supabaseUrl, supabaseAnonKey)
-  : null
-
-const isTestEnv = import.meta.env?.MODE === 'test'
-
 /**
- * Calcula un hash SHA-256 hexadecimal determinístico para trazabilidad RNF-06 en frontend puro.
+ * Calcula un hash SHA-256 hexadecimal determinístico (usado en verificación local de integridad).
  */
 export async function computeSha256Hex(input) {
   const text = String(input ?? '')
@@ -213,7 +300,6 @@ export async function computeSha256Hex(input) {
     }
   }
 
-  // Fallback SHA-256 en JS puro para entornos sin crypto.subtle (e.g. HTTP no seguro)
   const K = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -264,113 +350,45 @@ export async function computeSha256Hex(input) {
 }
 
 export async function fetchTelemetryData(unidadId, cicloId) {
-  if (supabase && !isTestEnv) {
+  if (import.meta.env?.MODE !== 'test' && getAuthToken()) {
     try {
-      const query = supabase.from('telemetria_lecturas').select('*').order('registrado_en', { ascending: false }).limit(30)
-      const { data: lecturas, error: lecturasErr } = await query
-      if (lecturasErr) throw lecturasErr
-
-      const actQuery = supabase.from('actuadores_eventos').select('*').order('ejecutado_en', { ascending: false }).limit(10)
-      const { data: actuadores, error: actErr } = await actQuery
-      if (actErr) throw actErr
-
-      if (Array.isArray(lecturas) && lecturas.length > 0) {
-        const hum = lecturas.find((r) => r.tipo_sensor === 'humedad_suelo')?.valor ?? 38
-        const tempH = lecturas.find((r) => r.tipo_sensor === 'temperatura')?.valor ?? 22
-        const humH = lecturas.find((r) => r.tipo_sensor === 'humedad_relativa')?.valor ?? 86
-        const freq = lecturas.find((r) => r.tipo_sensor === 'acustica' || r.tipo_sensor === 'frecuencia_acustica')?.valor ?? 245
-        const valvulaActiva = Array.isArray(actuadores) && actuadores.some((a) => a.tipo_actuador === 'electrovalvula_riego')
-        const nebActivo = Array.isArray(actuadores) && actuadores.some((a) => a.tipo_actuador === 'nebulizador_sustrato')
-        return {
-          humedadSueloHortalizas: Number(hum),
-          electrovalvulaRiegoHortalizas: valvulaActiva || Number(hum) < 40,
-          temperaturaHongos: Number(tempH),
-          humedadRelativaHongos: Number(humH),
-          nebulizadorSustratoHongos: nebActivo || Number(humH) < 80,
-          frecuenciaAcusticaApicultura: Number(freq)
-        }
-      }
+      return await apiGet('/telemetria', { params: { unidad_id: unidadId, ciclo_id: cicloId } })
     } catch {
-      // Respaldo controlado Santander cuando no hay lecturas IoT activas
-    }
-  }
-  if (cicloId === 2) {
-    return {
-      humedadSueloHortalizas: 54.0,
-      electrovalvulaRiegoHortalizas: false,
-      temperaturaHongos: 22.4,
-      humedadRelativaHongos: 78,
-      nebulizadorSustratoHongos: false,
-      frecuenciaAcusticaApicultura: 176
+      // Módulos IoT se conectan al backend en Fase 3 (Bloque C)
     }
   }
   return {
-    humedadSueloHortalizas: 37.5,
-    electrovalvulaRiegoHortalizas: true,
-    temperaturaHongos: 21.8,
-    humedadRelativaHongos: 84,
+    humedadSueloHortalizas: cicloId === 2 ? 54.0 : 37.5,
+    electrovalvulaRiegoHortalizas: cicloId !== 2,
+    temperaturaHongos: cicloId === 2 ? 22.4 : 21.8,
+    humedadRelativaHongos: cicloId === 2 ? 78 : 84,
     nebulizadorSustratoHongos: false,
-    frecuenciaAcusticaApicultura: 215
+    frecuenciaAcusticaApicultura: cicloId === 2 ? 176 : 215
   }
 }
 
 export async function fetchFinanceData() {
-  if (supabase && !isTestEnv) {
+  if (import.meta.env?.MODE !== 'test' && getAuthToken()) {
     try {
-      const [cosechasRes, laboresRes, appsRes, actRes] = await Promise.all([
-        supabase.from('cosechas_ventas').select('cantidad_kg, precio_venta_kg_cop'),
-        supabase.from('labores_culturales').select('costo_mano_obra_cop'),
-        supabase.from('aplicaciones_sanitarias').select('costo_insumo_cop'),
-        supabase.from('actuadores_eventos').select('costo_operativo_cop')
-      ])
-
-      const cosechas = cosechasRes.data || []
-      const labores = laboresRes.data || []
-      const apps = appsRes.data || []
-      const acts = actRes.data || []
-
-      if (cosechas.length || labores.length || apps.length || acts.length) {
-        const ingresosTotales = cosechas.reduce((acc, r) => acc + Number(r.cantidad_kg || 0) * Number(r.precio_venta_kg_cop || 0), 0)
-        const costoManoObra = labores.reduce((acc, r) => acc + Number(r.costo_mano_obra_cop || 0), 0)
-        const costoInsumosSanitarios = apps.reduce((acc, r) => acc + Number(r.costo_insumo_cop || 0), 0)
-        const costoHidricoEnergetico = acts.reduce((acc, r) => acc + Number(r.costo_operativo_cop || 0), 0)
-        return { ingresosTotales, costoManoObra, costoInsumosSanitarios, costoHidricoEnergetico }
-      }
+      return await apiGet('/finanzas/resumen')
     } catch {
-      // Respaldo financiero referencial
+      // Módulo Finanzas se conecta al backend en Fase 1 (Sprint 3)
     }
   }
   return {
-    ingresosTotales: 4850000,
-    costoManoObra: 1320000,
-    costoInsumosSanitarios: 640000,
-    costoHidricoEnergetico: 215000
+    ingresosTotales: 0,
+    costoManoObra: 0,
+    costoInsumosSanitarios: 0,
+    costoHidricoEnergetico: 0
   }
 }
 
-/**
- * Consulta la bitácora oficial ICA en Supabase o la construye encadenada con SHA-256
- * desde los registros locales en localStorage (resiliencia offline RNF-05/RNF-06).
- */
 export async function fetchIcaBookData() {
-  if (supabase && !isTestEnv) {
+  if (import.meta.env?.MODE !== 'test' && getAuthToken()) {
     try {
-      const { data } = await supabase
-        .from('libro_oficial_ica')
-        .select('*')
-        .order('registrado_en', { ascending: true })
-
-      if (Array.isArray(data) && data.length > 0) {
-        const records = data.map((r) => ({
-          ...r,
-          fecha: r.registrado_en ? String(r.registrado_en).slice(0, 10) : r.fecha || '',
-          resumen: typeof r.payload_json === 'object' ? JSON.stringify(r.payload_json) : String(r.payload_json || '')
-        }))
-        const reportHash = await computeSha256Hex(JSON.stringify(records))
-        return { records, reportHash }
-      }
+      return await apiGet('/libro-ica')
     } catch {
-      // Continuar con respaldo local encadenado SHA-256
+      // Módulo Libro ICA se conecta al backend en Fase 2 (Sprint 5)
     }
   }
 
@@ -461,12 +479,15 @@ export async function fetchIcaBookData() {
 }
 
 export default {
-  supabase,
   API_BASE_URL,
   TOKEN_KEY,
+  REFRESH_TOKEN_KEY,
   getAuthToken,
   setAuthToken,
   clearAuthToken,
+  getRefreshToken,
+  setRefreshToken,
+  clearRefreshToken,
   apiRequest,
   apiGet,
   apiPost,

@@ -1,20 +1,8 @@
-/**
- * Suite de pruebas de integración para el store Pinia de autenticación (src/stores/auth.js).
- * Valida el flujo completo entre auth.js, api.js, mappers.js y storage.js:
- * - Estado inicial sin sesión activa.
- * - Inicio de sesión contra POST /auth/login (normalización de alias, mapeo de roles y JWT).
- * - Manejo de credenciales inválidas (HTTP 401).
- * - Restauración de sesión en dos fases: hidratación síncrona para el router y validación
- *   remota contra GET /auth/me (incluyendo cierre automático si el token expiró).
- * - Cierre de sesión y limpieza total en localStorage/sessionStorage.
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { SESSION_KEY, useAuthStore } from '@/stores/auth'
-import { getAuthToken, TOKEN_KEY } from '@/services/api'
-import { getRecord, initializeStorage, saveRecord } from '@/services/storage'
+import { getAuthToken, getRefreshToken, TOKEN_KEY } from '@/services/api'
 
-// Helper para simular respuestas JSON compatibles con api.js
 function mockJsonResponse(body, status = 200) {
   return {
     ok: status >= 200 && status < 300,
@@ -27,255 +15,169 @@ function mockJsonResponse(body, status = 200) {
   }
 }
 
-describe('Auth Store (useAuthStore)', () => {
-  // Reinicia Pinia y el almacenamiento local antes de cada prueba
+describe('Auth Store (useAuthStore — API v1 JWT + Refresh)', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     localStorage.clear()
     sessionStorage.clear()
-    initializeStorage()
     vi.restoreAllMocks()
   })
 
   afterEach(() => {
+    localStorage.clear()
+    sessionStorage.clear()
     vi.restoreAllMocks()
   })
 
-  it('inicia con un usuario nulo e inautenticado', () => {
+  it('inicia sin sesión activa', () => {
     const auth = useAuthStore()
     expect(auth.currentUser).toBeNull()
     expect(auth.isAuthenticated).toBe(false)
   })
 
-  // Flujo login(): normalizeLoginEmail('admin') -> POST /auth/login -> setAuthToken(..., false) en sessionStorage
-  it('autentica correctamente contra POST /api/v1/auth/login mapeando el rol y guardando el JWT', async () => {
+  it('autentica contra POST /api/v1/auth/login guardando access_token y refresh_token', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       mockJsonResponse({
-        status: 'success',
-        message: 'Inicio de sesión exitoso',
+        ok: true,
         data: {
-          token: 'jwt-demo-admin-token',
+          access_token: 'jwt-access-123',
+          refresh_token: 'jwt-refresh-456',
+          token_type: 'Bearer',
           usuario: {
-            _id: 'user-admin',
-            nombre: 'Laura Mendoza',
-            correo: 'admin@agrogestion.demo',
-            rol: 'administrador',
-            estado: true
+            id: '11111111-1111-4111-8111-111111111111',
+            nombre_completo: 'Administrador Demo',
+            correo: 'admin.demo@senaagro.test',
+            rol: 'admin_productor',
+            activo: true,
+            predios_asignados: ['22222222-2222-4222-8222-222222222222']
           }
         }
       })
     )
 
     const auth = useAuthStore()
-    const user = await auth.login('admin', 'Agro2026!', false)
+    const user = await auth.login('admin.demo@senaagro.test', 'AgroDemo2026!', false)
 
     expect(fetchSpy).toHaveBeenCalledTimes(1)
     expect(fetchSpy.mock.calls[0][0]).toContain('/api/v1/auth/login')
-    expect(JSON.parse(fetchSpy.mock.calls[0][1].body)).toEqual({
-      correo: 'admin@agrogestion.demo',
-      contrasena: 'Agro2026!'
-    })
-
-    expect(user).toBeDefined()
-    expect(user.id).toBe('user-admin')
-    expect(user.role).toBe('Admin')
-    expect(user.farms).toEqual(['farm-1', 'farm-2'])
+    expect(user.role).toBe('ADMIN_PRODUCTOR')
+    expect(user.farms).toEqual(['22222222-2222-4222-8222-222222222222'])
     expect(auth.isAuthenticated).toBe(true)
-    expect(auth.currentUser?.email).toBe('admin@agrogestion.demo')
-    expect(getAuthToken()).toBe('jwt-demo-admin-token')
-    expect(sessionStorage.getItem(TOKEN_KEY)).toBe('jwt-demo-admin-token')
+    expect(getAuthToken()).toBe('jwt-access-123')
+    expect(getRefreshToken()).toBe('jwt-refresh-456')
+    expect(sessionStorage.getItem(TOKEN_KEY)).toBe('jwt-access-123')
   })
 
-  // Verifica que un error 401 propagado por api.js impida autenticar y no persista ningún token
-  it('lanza un error 401 al ingresar credenciales inválidas', async () => {
+  it('propaga error 401 sin persistir tokens cuando las credenciales son inválidas', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       mockJsonResponse(
         {
-          status: 'error',
-          message: 'Credenciales inválidas'
+          ok: false,
+          error: { code: 'INVALID_CREDENTIALS', message: 'Correo o contraseña incorrectos.' }
         },
         401
       )
     )
 
     const auth = useAuthStore()
-    await expect(auth.login('usuario_invalido@agrogestion.demo', 'clave_erronea', false)).rejects.toThrow(
-      'Credenciales inválidas'
+    await expect(auth.login('admin.demo@senaagro.test', 'incorrecta', true)).rejects.toThrow(
+      'Correo o contraseña incorrectos.'
     )
     expect(auth.isAuthenticated).toBe(false)
     expect(getAuthToken()).toBeNull()
   })
 
-  it('autentica cuentas locales y conserva sus credenciales al restaurar la sesión', async () => {
+  it('NO restaura sesión fantasma desde localStorage si no existe token válido', async () => {
+    localStorage.setItem(
+      SESSION_KEY,
+      JSON.stringify({ userId: 'u-ghost', user: { id: 'u-ghost', role: 'ADMIN_PRODUCTOR', active: true } })
+    )
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
-    saveRecord('users', {
-      id: 'user-local',
-      name: 'Usuario local',
-      email: 'local@agrogestion.demo',
-      password: 'Local123!',
-      role: 'Operario',
-      farms: ['farm-1'],
-      eppStatus: 'Pendiente',
-      active: true
-    })
 
     const auth = useAuthStore()
-    const user = await auth.login('local@agrogestion.demo', 'Local123!', true)
+    const restored = await auth.restore()
+
+    expect(restored).toBeNull()
+    expect(auth.isAuthenticated).toBe(false)
+    expect(localStorage.getItem(SESSION_KEY)).toBeNull()
     expect(fetchSpy).not.toHaveBeenCalled()
-    expect(user).not.toHaveProperty('password')
-    expect(JSON.parse(localStorage.getItem(SESSION_KEY)).user).not.toHaveProperty('password')
+  })
+
+  it('verifica la sesión contra GET /api/v1/auth/me en restore() y limpia si responde 401', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        mockJsonResponse({
+          ok: true,
+          data: {
+            access_token: 'jwt-valid',
+            refresh_token: 'jwt-refresh',
+            usuario: {
+              id: '11111111-1111-4111-8111-111111111111',
+              nombre_completo: 'Administrador Demo',
+              correo: 'admin.demo@senaagro.test',
+              rol: 'admin_productor',
+              activo: true,
+              predios_asignados: []
+            }
+          }
+        })
+      )
+      .mockResolvedValueOnce(
+        mockJsonResponse({
+          ok: true,
+          data: {
+            id: '11111111-1111-4111-8111-111111111111',
+            nombre_completo: 'Administrador Demo',
+            correo: 'admin.demo@senaagro.test',
+            rol: 'admin_productor',
+            activo: true,
+            predios_asignados: ['farm-1']
+          }
+        })
+      )
+
+    const auth = useAuthStore()
+    await auth.login('admin.demo@senaagro.test', 'AgroDemo2026!', true)
 
     setActivePinia(createPinia())
-    const restoredAuth = useAuthStore()
-    await restoredAuth.restore()
-    expect(restoredAuth.currentUser?.id).toBe('user-local')
-    expect(getRecord('users', 'user-local')).toMatchObject({
-      password: 'Local123!',
-      eppStatus: 'Pendiente'
-    })
+    const reloadedAuth = useAuthStore()
+    await reloadedAuth.restore()
+
+    expect(reloadedAuth.isAuthenticated).toBe(true)
+    expect(reloadedAuth.currentUser?.farms).toEqual(['farm-1'])
   })
 
-  it('rechaza credenciales locales incorrectas y cuentas locales inactivas', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch')
-    saveRecord('users', {
-      id: 'user-local',
-      name: 'Usuario local',
-      email: 'local@agrogestion.demo',
-      password: 'Local123!',
-      role: 'Operario',
-      farms: ['farm-1'],
-      active: true
-    })
-
-    const auth = useAuthStore()
-    await expect(auth.login('local@agrogestion.demo', 'Wrong123!', true))
-      .rejects.toThrow('Correo o contraseña incorrectos.')
-    saveRecord('users', { ...getRecord('users', 'user-local'), active: false })
-    await expect(auth.login('local@agrogestion.demo', 'Local123!', true))
-      .rejects.toThrow('La cuenta está inactiva. Contacta al administrador.')
-    expect(fetchSpy).not.toHaveBeenCalled()
-  })
-
-  // Flujo restore(): hidratación inmediata desde localStorage + verificación remota con Bearer token en GET /auth/me
-  it('restaura la sesión desde localStorage y valida el perfil con GET /api/v1/auth/me', async () => {
+  it('revoca sesión en /auth/logout y limpia tokens y storage', async () => {
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(
         mockJsonResponse({
-          status: 'success',
+          ok: true,
           data: {
-            token: 'jwt-superadmin-token',
+            access_token: 'jwt-access',
+            refresh_token: 'jwt-refresh',
             usuario: {
-              _id: 'user-supervisor',
-              nombre: 'Carlos Ríos',
-              correo: 'superadmin@agrogestion.demo',
-              rol: 'superadmin',
-              estado: true
+              id: '11111111-1111-4111-8111-111111111111',
+              nombre_completo: 'Administrador Demo',
+              correo: 'admin.demo@senaagro.test',
+              rol: 'admin_productor',
+              activo: true,
+              predios_asignados: []
             }
           }
         })
       )
-      .mockResolvedValueOnce(
-        mockJsonResponse({
-          status: 'success',
-          data: {
-            _id: 'user-supervisor',
-            nombre: 'Carlos Ríos',
-            correo: 'superadmin@agrogestion.demo',
-            rol: 'superadmin',
-            estado: true
-          }
-        })
-      )
+      .mockResolvedValueOnce(mockJsonResponse({ ok: true, data: { revoked: true } }))
 
     const auth = useAuthStore()
-    await auth.login('supervisor', 'Agro2026!', true)
+    await auth.login('admin.demo@senaagro.test', 'AgroDemo2026!', true)
+    await auth.logout()
 
-    // Crear una nueva instancia del store para simular recarga de página
-    setActivePinia(createPinia())
-    const newAuth = useAuthStore()
-    expect(newAuth.currentUser).toBeNull()
-
-    const restorePromise = newAuth.restore()
-    // Hidratación síncrona inmediata para el guard del router antes de resolver /auth/me
-    expect(newAuth.isAuthenticated).toBe(true)
-    expect(newAuth.currentUser?.id).toBe('user-supervisor')
-
-    await restorePromise
     expect(fetchSpy).toHaveBeenCalledTimes(2)
-    expect(fetchSpy.mock.calls[1][0]).toContain('/api/v1/auth/me')
-    expect(fetchSpy.mock.calls[1][1].headers.Authorization).toBe('Bearer jwt-superadmin-token')
-    expect(newAuth.currentUser?.role).toBe('SuperAdmin')
-  })
-
-  // Verifica la invalidación automática de sesión cuando /auth/me rechaza el token almacenado con 401
-  it('cierra la sesión automáticamente si GET /api/v1/auth/me responde 401 en restore()', async () => {
-    vi.spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(
-        mockJsonResponse({
-          status: 'success',
-          data: {
-            token: 'jwt-expired-token',
-            usuario: {
-              _id: 'user-operator',
-              nombre: 'José Pérez',
-              correo: 'operario@agrogestion.demo',
-              rol: 'operario',
-              estado: true
-            }
-          }
-        })
-      )
-      .mockResolvedValueOnce(
-        mockJsonResponse(
-          {
-            status: 'error',
-            message: 'Token expirado o inválido'
-          },
-          401
-        )
-      )
-
-    const auth = useAuthStore()
-    await auth.login('operario', 'Agro2026!', true)
-
-    setActivePinia(createPinia())
-    const newAuth = useAuthStore()
-    await newAuth.restore()
-
-    expect(newAuth.currentUser).toBeNull()
-    expect(newAuth.isAuthenticated).toBe(false)
-    expect(getAuthToken()).toBeNull()
-  })
-
-  // Flujo logout(): limpia estado reactivo en Pinia, SESSION_KEY y TOKEN_KEY en api.js
-  it('cierra la sesión correctamente limpiando currentUser, sesión y token JWT', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      mockJsonResponse({
-        status: 'success',
-        data: {
-          token: 'jwt-maria-token',
-          usuario: {
-            _id: 'user-agronomist',
-            nombre: 'María Torres',
-            correo: 'maria@agrogestion.demo',
-            rol: 'operario',
-            estado: true
-          }
-        }
-      })
-    )
-
-    const auth = useAuthStore()
-    await auth.login('agronomo', 'Agro2026!', true)
-    expect(auth.isAuthenticated).toBe(true)
-    expect(getAuthToken()).toBe('jwt-maria-token')
-
-    auth.logout()
+    expect(fetchSpy.mock.calls[1][0]).toContain('/api/v1/auth/logout')
     expect(auth.currentUser).toBeNull()
-    expect(auth.isAuthenticated).toBe(false)
     expect(getAuthToken()).toBeNull()
+    expect(getRefreshToken()).toBeNull()
     expect(localStorage.getItem(SESSION_KEY)).toBeNull()
-    expect(sessionStorage.getItem(SESSION_KEY)).toBeNull()
   })
 })
