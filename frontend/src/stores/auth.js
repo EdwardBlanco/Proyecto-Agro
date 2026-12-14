@@ -1,51 +1,43 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { supabase } from '@/services/supabase'
+import {
+  apiGet,
+  apiPost,
+  clearAuthToken,
+  clearRefreshToken,
+  getAuthToken,
+  getRefreshToken,
+  setAuthToken,
+  setRefreshToken
+} from '@/services/api'
 import { normalizeLoginEmail } from '@/services/mappers'
 
 export const SESSION_KEY = 'agrogestion.session.v1'
 
-function mapPerfilToSessionUser(perfil, farmIds = []) {
-  if (!perfil) return null
-  return {
-    id: perfil.id,
-    authUserId: perfil.auth_user_id || null,
-    name: perfil.nombre_completo,
-    email: perfil.correo,
-    role: String(perfil.rol || '').toUpperCase(),
-    eppExpiresAt: perfil.fecha_vencimiento_epp || null,
-    active: perfil.activo !== false,
-    farms: farmIds
-  }
+function mapBackendRoleToSessionRole(rawRole) {
+  const normalized = String(rawRole || '').trim().toLowerCase()
+  if (['admin_productor', 'administrador', 'admin'].includes(normalized)) return 'ADMIN_PRODUCTOR'
+  if (['tecnico_agronomo', 'agronomo', 'agrónomo'].includes(normalized)) return 'TECNICO_AGRONOMO'
+  if (['operario_campo', 'operario'].includes(normalized)) return 'OPERARIO_CAMPO'
+  if (normalized === 'nodo_iot_system') return 'NODO_IOT_SYSTEM'
+  return String(rawRole || 'OPERARIO_CAMPO').toUpperCase()
 }
 
-async function fetchPerfilConPredios(authUser) {
-  if (!authUser) return null
-
-  const { data: perfil, error } = await supabase
-    .from('perfiles_usuarios')
-    .select('id, auth_user_id, nombre_completo, correo, rol, fecha_vencimiento_epp, activo')
-    .or(`auth_user_id.eq.${authUser.id},correo.ilike.${authUser.email}`)
-    .maybeSingle()
-
-  if (error || !perfil || perfil.activo === false) return null
-
-  // Si auth_user_id aún estaba nulo, lo enlazamos ahora
-  if (!perfil.auth_user_id) {
-    await supabase
-      .from('perfiles_usuarios')
-      .update({ auth_user_id: authUser.id })
-      .eq('id', perfil.id)
+function mapApiUserToSessionUser(apiUser) {
+  if (!apiUser || typeof apiUser !== 'object') return null
+  return {
+    id: String(apiUser.id ?? apiUser._id ?? ''),
+    name: apiUser.nombre_completo ?? apiUser.nombre ?? apiUser.name ?? '',
+    email: String(apiUser.correo ?? apiUser.email ?? '').trim().toLowerCase(),
+    role: mapBackendRoleToSessionRole(apiUser.rol ?? apiUser.role),
+    eppExpiresAt: apiUser.fecha_vencimiento_epp || null,
+    active: apiUser.activo !== undefined ? Boolean(apiUser.activo) : apiUser.estado !== false,
+    farms: Array.isArray(apiUser.predios_asignados)
+      ? apiUser.predios_asignados.map(String)
+      : Array.isArray(apiUser.farms)
+        ? apiUser.farms.map(String)
+        : []
   }
-
-  const { data: asignaciones } = await supabase
-    .from('usuarios_predios')
-    .select('predio_id')
-    .eq('usuario_id', perfil.id)
-    .eq('activo', true)
-
-  const farmIds = (asignaciones || []).map((row) => row.predio_id)
-  return mapPerfilToSessionUser(perfil, farmIds)
 }
 
 export const useAuthStore = defineStore('auth', () => {
@@ -68,25 +60,37 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  function clearAllSessionState() {
+    currentUser.value = null
+    clearAuthToken()
+    clearRefreshToken()
+    localStorage.removeItem(SESSION_KEY)
+    sessionStorage.removeItem(SESSION_KEY)
+  }
+
   async function restore(forceVerify = false) {
     if (ready.value && !forceVerify) return currentUser.value
 
+    const token = getAuthToken()
+    if (!token) {
+      clearAllSessionState()
+      ready.value = true
+      return null
+    }
+
+    const remember = Boolean(localStorage.getItem(SESSION_KEY) || localStorage.getItem('agrogestion.token.v1'))
+
     try {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (session?.user) {
-        const mappedUser = await fetchPerfilConPredios(session.user)
-        currentUser.value = mappedUser
-        persistSession(mappedUser, true)
+      const profile = await apiGet('/auth/me')
+      const mapped = mapApiUserToSessionUser(profile)
+      if (!mapped || !mapped.active) {
+        clearAllSessionState()
       } else {
-        const raw = localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY)
-        if (raw) {
-          const parsed = JSON.parse(raw)
-          currentUser.value = parsed?.user?.active !== false ? parsed.user : null
-        }
+        currentUser.value = mapped
+        persistSession(mapped, remember)
       }
-    } catch (error) {
-      console.error('Error restaurando sesión con Supabase:', error)
-      currentUser.value = null
+    } catch {
+      clearAllSessionState()
     } finally {
       ready.value = true
     }
@@ -100,24 +104,25 @@ export const useAuthStore = defineStore('auth', () => {
       throw new Error('Ingresa tu correo y contraseña.')
     }
 
-    const email = normalizeLoginEmail(cleanIdentifier)
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email,
-      password: String(password)
-    })
+    const correo = normalizeLoginEmail(cleanIdentifier)
+    const result = await apiPost(
+      '/auth/login',
+      { correo, contrasena: String(password) },
+      { skipAuthRefresh: true }
+    )
 
-    if (error) {
-      throw new Error(error.message === 'Invalid login credentials'
-        ? 'Correo o contraseña incorrectos.'
-        : error.message)
+    const accessToken = result?.access_token || result?.token
+    const refreshToken = result?.refresh_token || null
+    const mappedUser = mapApiUserToSessionUser(result?.usuario)
+
+    if (!accessToken || !mappedUser) {
+      throw new Error('Respuesta de autenticación inválida del servidor.')
     }
 
-    const mappedUser = await fetchPerfilConPredios(data.user)
-    if (!mappedUser) {
-      await supabase.auth.signOut()
-      throw new Error('Tu usuario no tiene un perfil activo en SENAagro. Contacta al administrador.')
+    setAuthToken(accessToken, Boolean(remember))
+    if (refreshToken) {
+      setRefreshToken(refreshToken, Boolean(remember))
     }
-
     persistSession(mappedUser, Boolean(remember))
     currentUser.value = mappedUser
     ready.value = true
@@ -125,10 +130,17 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function logout() {
-    currentUser.value = null
-    localStorage.removeItem(SESSION_KEY)
-    sessionStorage.removeItem(SESSION_KEY)
-    await supabase.auth.signOut()
+    const refreshToken = getRefreshToken()
+    try {
+      if (refreshToken) {
+        await apiPost('/auth/logout', { refresh_token: refreshToken }, { skipAuthRefresh: true })
+      }
+    } catch {
+      // Limpiar siempre la sesión local aunque el servidor no responda
+    } finally {
+      clearAllSessionState()
+      ready.value = true
+    }
   }
 
   const isAuthenticated = computed(() => Boolean(currentUser.value))

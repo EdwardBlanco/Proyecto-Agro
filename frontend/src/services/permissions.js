@@ -1,6 +1,6 @@
 /**
  * Matriz de control de acceso basado en roles (RBAC) en el frontend.
- * Sincronizada con las políticas RLS de Supabase (v2.2).
+ * Alineada con los 4 roles oficiales del backend API v1 (PA-08).
  */
 
 const access = {
@@ -30,7 +30,7 @@ const writeAccess = {
     'nurseries', 'harvests', 'telemetry'
   ],
   OPERARIO_CAMPO: [
-    'activities'
+    'activities', 'harvests'
   ]
 }
 
